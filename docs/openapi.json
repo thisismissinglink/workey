@@ -1,0 +1,812 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "workey Wire Protocol API",
+    "version": "1.0.0",
+    "summary": "Contract-driven, pluggable browser execution worker HTTP API",
+    "description": "workey is a standalone, contract-driven browser execution worker that drives an authenticated Chrome/Chromium session over Chrome DevTools Protocol (CDP) and executes pluggable, contract-validated JavaScript extractors. Communication takes place over loopback TCP (default 127.0.0.1:9001) or a Unix domain socket with HMAC-SHA256 request authentication."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:9001",
+      "description": "Default loopback TCP listener"
+    }
+  ],
+  "tags": [
+    {
+      "name": "System",
+      "description": "Worker health, OpenAPI discovery, and operation introspection"
+    },
+    {
+      "name": "Execution",
+      "description": "Contract-validated browser operation execution, login flow, and authenticated media retrieval"
+    }
+  ],
+  "security": [
+    {
+      "WorkeyTimestamp": [],
+      "WorkeySignature": []
+    }
+  ],
+  "paths": {
+    "/v1/health": {
+      "get": {
+        "tags": ["System"],
+        "operationId": "getHealth",
+        "summary": "Check worker and browser debugger health",
+        "description": "Returns the worker readiness state, Chrome CDP WebSocket connectivity, browser execution slot utilization, combined script digest, and registered operation count. Requires HMAC authentication by default; unauthenticated access is permitted when -public-health / WORKEY_PUBLIC_HEALTH=1 is enabled.",
+        "security": [
+          {
+            "WorkeyTimestamp": [],
+            "WorkeySignature": []
+          },
+          {}
+        ],
+        "responses": {
+          "200": {
+            "description": "Worker health snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/v1/openapi.json": {
+      "get": {
+        "tags": ["System"],
+        "operationId": "getOpenAPISpec",
+        "summary": "Retrieve embedded OpenAPI 3.1.0 specification",
+        "description": "Serves the embedded OpenAPI 3.1.0 JSON contract describing all workey endpoints, authentication headers, schemas, and error codes.",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1.0 JSON document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/v1/operations": {
+      "get": {
+        "tags": ["System"],
+        "operationId": "listOperations",
+        "summary": "List registered declarative operations",
+        "description": "Returns sorted metadata for every registered operation contract, including script ID, current SHA-256 script digest, rendered-tab requirement, and parameter specifications.",
+        "responses": {
+          "200": {
+            "description": "Registered operation catalog and active script digests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/v1/execute": {
+      "post": {
+        "tags": ["Execution"],
+        "operationId": "executeOperation",
+        "summary": "Execute a registered browser operation",
+        "description": "Validates the operation name and parameters against the declarative contract, navigates a Chrome tab via CDP, evaluates the active JavaScript extractor (embedded or overridden via -scripts-dir), validates the JSON output contract, and returns structured results.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecuteRequest"
+              },
+              "examples": {
+                "profileGet": {
+                  "summary": "Read a profile by slug",
+                  "value": {
+                    "operation": "profile.get",
+                    "params": {
+                      "slug": "ada-lovelace"
+                    }
+                  }
+                },
+                "jobsSearch": {
+                  "summary": "Search remote Go jobs posted in the last week",
+                  "value": {
+                    "operation": "jobs.list",
+                    "params": {
+                      "q": "golang engineer",
+                      "posted_within": "week",
+                      "workplace": ["remote"],
+                      "page": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Operation executed and validated successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecuteResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidParams"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/OperationOrTargetNotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/Busy"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "502": {
+            "$ref": "#/components/responses/ContractViolation"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthOrDebuggerUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        }
+      }
+    },
+    "/v1/login": {
+      "post": {
+        "tags": ["Execution"],
+        "operationId": "loginSession",
+        "summary": "Validate or interactively establish an authenticated browser session",
+        "description": "When force is false (default), runs auth.validate first and returns immediately if authenticated. When authentication is required or force is true, opens a visible login tab in the attached Chrome instance, waits until the auth-wall predicate clears on an allowed origin, and verifies session identity via auth.validate.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              },
+              "examples": {
+                "checkOrLogin": {
+                  "summary": "Check session and open login tab only if needed",
+                  "value": {
+                    "force": false
+                  }
+                },
+                "forceLogin": {
+                  "summary": "Always open a visible login tab",
+                  "value": {
+                    "force": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Authenticated session verified",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecuteResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidParams"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/Busy"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "502": {
+            "$ref": "#/components/responses/ContractViolation"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthOrDebuggerUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        }
+      }
+    },
+    "/v1/media": {
+      "post": {
+        "tags": ["Execution"],
+        "operationId": "fetchMedia",
+        "summary": "Fetch an allowlisted remote media asset",
+        "description": "Validates the target HTTPS media URL against allowed CDN host rules (licdn.com and *.licdn.com, including every redirect hop, max 10 MiB, 20s timeout) and streams the media bytes back with a sanitized Content-Type (image/*, video/*, application/pdf, or application/octet-stream).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MediaRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Raw media payload",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidMediaOrParams"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/TargetNotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/Busy"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "502": {
+            "$ref": "#/components/responses/MediaUpstreamFailed"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthOrDebuggerUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "WorkeyTimestamp": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Workey-Timestamp",
+        "description": "Unix timestamp in seconds (integer string) representing request creation time. Requests outside the +/- 60 second replay window are rejected with 401 unauthorized."
+      },
+      "WorkeySignature": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Workey-Signature",
+        "description": "HMAC-SHA256 digest formatted as \"sha256=<hex>\" over the canonical signing string: METHOD + \"\\n\" + PATH + \"\\n\" + TIMESTAMP + \"\\n\" + SHA256_HEX(BODY), computed with WORKEY_SECRET."
+      }
+    },
+    "schemas": {
+      "HealthResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ok",
+          "state",
+          "chrome_connected",
+          "slots_busy",
+          "slots_max",
+          "scripts_digest",
+          "operations_count"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "Indicates the HTTP worker process is responding."
+          },
+          "state": {
+            "type": "string",
+            "enum": ["healthy", "degraded"],
+            "description": "\"healthy\" when chrome_connected is true; otherwise \"degraded\"."
+          },
+          "chrome_connected": {
+            "type": "boolean",
+            "description": "Whether the shared Chrome DevTools Protocol WebSocket connection is currently alive."
+          },
+          "slots_busy": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of browser execution slots currently in use."
+          },
+          "slots_max": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8,
+            "description": "Configured maximum concurrent browser execution slots (default 2, capped at 8)."
+          },
+          "scripts_digest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "Deterministic SHA-256 digest covering all active JavaScript extractors in sorted ID order."
+          },
+          "operations_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Total number of registered declarative operations."
+          }
+        }
+      },
+      "ParamSpec": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "type", "required", "description"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Parameter key expected inside ExecuteRequest.params."
+          },
+          "type": {
+            "type": "string",
+            "enum": ["string", "integer", "boolean", "string[]"],
+            "description": "Declarative parameter value type."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "Whether the parameter is mandatory for the operation."
+          },
+          "description": {
+            "type": "string",
+            "description": "Human-readable description and constraints for the parameter."
+          }
+        }
+      },
+      "OperationInfo": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "script_id", "rendered", "description"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Unique dotted operation name (for example, \"profile.get\" or \"jobs.list\")."
+          },
+          "script_id": {
+            "type": "string",
+            "description": "Identifier of the JavaScript extractor file (<script_id>.js) executed for this operation."
+          },
+          "script_digest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "SHA-256 digest of the currently active extractor script."
+          },
+          "rendered": {
+            "type": "boolean",
+            "description": "Whether execution enables focus and viewport emulation for lazy/virtualized views (90s timeout vs 30s)."
+          },
+          "description": {
+            "type": "string",
+            "description": "Summary of the operation's behavior."
+          },
+          "params": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ParamSpec"
+            },
+            "description": "Parameter specifications accepted by this operation."
+          }
+        }
+      },
+      "OperationsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scripts_digest", "operations"],
+        "properties": {
+          "scripts_digest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "Combined SHA-256 digest across all active extractor scripts."
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OperationInfo"
+            }
+          }
+        }
+      },
+      "ExecuteRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operation"],
+        "properties": {
+          "operation": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Registered operation name to execute."
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Operation-specific parameter map validated before browser execution."
+          }
+        }
+      },
+      "ExecuteResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operation", "script_id", "duration_ms", "data"],
+        "properties": {
+          "operation": {
+            "type": "string",
+            "description": "Executed operation name."
+          },
+          "script_id": {
+            "type": "string",
+            "description": "Extractor script ID used during execution."
+          },
+          "script_digest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "SHA-256 digest of the extractor script that produced data."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "Browser read/evaluation duration in milliseconds."
+          },
+          "data": {
+            "type": ["object", "array"],
+            "description": "Contract-validated JSON object or array returned by the JavaScript extractor."
+          }
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, bypasses the initial auth.validate check and opens a visible login tab immediately."
+          }
+        }
+      },
+      "MediaRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["url"],
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "HTTPS URL of an allowlisted media resource to fetch."
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "enum": [
+          "unauthorized",
+          "method_not_allowed",
+          "invalid_params",
+          "invalid_media_url",
+          "unknown_operation",
+          "not_found",
+          "busy",
+          "contract_violation",
+          "auth_required",
+          "debugger_unavailable",
+          "timeout",
+          "internal_error"
+        ],
+        "description": "Primary wire-protocol error codes."
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "message", "retryable"],
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "Machine-readable error code (see ErrorCode enum; media/payload helpers may also emit payload_too_large, media_too_large, or media_fetch_failed)."
+              },
+              "message": {
+                "type": "string",
+                "description": "Human-readable diagnostic description."
+              },
+              "retryable": {
+                "type": "boolean",
+                "description": "Whether the caller may safely retry the request after backoff."
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "InvalidParams": {
+        "description": "Malformed request body or invalid operation parameters (code: invalid_params).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": {
+                "code": "invalid_params",
+                "message": "missing required parameter \"slug\"",
+                "retryable": false
+              }
+            }
+          }
+        }
+      },
+      "InvalidMediaOrParams": {
+        "description": "Invalid JSON body (invalid_params) or disallowed media URL (invalid_media_url).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": {
+                "code": "invalid_media_url",
+                "message": "media host \"example.com\" is not allowed",
+                "retryable": false
+              }
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing, expired, or invalid HMAC-SHA256 request authentication (code: unauthorized).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": {
+                "code": "unauthorized",
+                "message": "invalid or missing HMAC signature",
+                "retryable": false
+              }
+            }
+          }
+        }
+      },
+      "OperationOrTargetNotFound": {
+        "description": "Operation is unregistered (unknown_operation) or the target entity was not found (not_found).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "examples": {
+              "unknownOperation": {
+                "value": {
+                  "error": {
+                    "code": "unknown_operation",
+                    "message": "unknown operation \"nope.missing\"",
+                    "retryable": false
+                  }
+                }
+              },
+              "notFound": {
+                "value": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "profile.get target not found",
+                    "retryable": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "TargetNotFound": {
+        "description": "Target resource does not exist (code: not_found).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "MethodNotAllowed": {
+        "description": "HTTP method is not supported on this endpoint (code: method_not_allowed).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": {
+                "code": "method_not_allowed",
+                "message": "method GET not allowed",
+                "retryable": false
+              }
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "Request body exceeds 1 MiB or upstream media exceeds 10 MiB.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "Busy": {
+        "description": "All concurrent browser slots are occupied (code: busy).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": {
+                "code": "busy",
+                "message": "browser slots are busy",
+                "retryable": true
+              }
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "Unexpected worker failure (code: internal_error).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "ContractViolation": {
+        "description": "JavaScript extractor returned empty, null, malformed JSON, or non-conforming data (code: contract_violation).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": {
+                "code": "contract_violation",
+                "message": "empty or null browser payload",
+                "retryable": false
+              }
+            }
+          }
+        }
+      },
+      "MediaUpstreamFailed": {
+        "description": "Upstream media server returned a non-2xx response or failed during relay.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "AuthOrDebuggerUnavailable": {
+        "description": "Session requires authentication (auth_required, retryable=false) or Chrome CDP debugger is unreachable (debugger_unavailable, retryable=true).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "examples": {
+              "authRequired": {
+                "value": {
+                  "error": {
+                    "code": "auth_required",
+                    "message": "browser session requires authentication",
+                    "retryable": false
+                  }
+                }
+              },
+              "debuggerUnavailable": {
+                "value": {
+                  "error": {
+                    "code": "debugger_unavailable",
+                    "message": "browser debugger is unavailable",
+                    "retryable": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Timeout": {
+        "description": "Browser navigation, evaluation, or request context timed out (code: timeout).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": {
+                "code": "timeout",
+                "message": "operation timed out",
+                "retryable": true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
