@@ -15,10 +15,7 @@ import (
 	"github.com/clysnelzum/workey/internal/server"
 )
 
-const (
-	testSecret   = "0123456789abcdef0123456789abcdef" // 32 chars
-	testChromeWS = "ws://127.0.0.1:9222/devtools/browser/test-id"
-)
+const testSecret = "0123456789abcdef0123456789abcdef" // 32 chars
 
 func mapEnv(m map[string]string) func(string) string {
 	return func(k string) string {
@@ -28,8 +25,7 @@ func mapEnv(m map[string]string) func(string) string {
 
 func TestParseConfigDefaultsAndEnvOverrides(t *testing.T) {
 	cfg, err := parseConfig(nil, mapEnv(map[string]string{
-		"WORKEY_SECRET":    "  " + testSecret + "  ",
-		"WORKEY_CHROME_WS": testChromeWS,
+		"WORKEY_SECRET": "  " + testSecret + "  ",
 	}))
 	if err != nil {
 		t.Fatalf("parseConfig failed: %v", err)
@@ -43,14 +39,8 @@ func TestParseConfigDefaultsAndEnvOverrides(t *testing.T) {
 	if cfg.Secret != testSecret {
 		t.Fatalf("Secret = %q, want trimmed secret", cfg.Secret)
 	}
-	if cfg.ChromeWS != testChromeWS {
-		t.Fatalf("ChromeWS = %q, want %q", cfg.ChromeWS, testChromeWS)
-	}
-	if cfg.MaxSlots != 2 {
-		t.Fatalf("MaxSlots = %d, want 2", cfg.MaxSlots)
-	}
-	if cfg.MinDelay != 0 || cfg.Jitter != 0 {
-		t.Fatalf("MinDelay/Jitter = (%v, %v), want (0, 0)", cfg.MinDelay, cfg.Jitter)
+	if cfg.SessionsFile != "" {
+		t.Fatalf("SessionsFile = %q, want empty", cfg.SessionsFile)
 	}
 	if cfg.PublicHealth {
 		t.Fatalf("PublicHealth = true, want false")
@@ -72,10 +62,7 @@ func TestParseConfigSecretValidation(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := parseConfig(
-				[]string{"-chrome-ws", testChromeWS},
-				mapEnv(map[string]string{"WORKEY_SECRET": tc.secret}),
-			)
+			_, err := parseConfig(nil, mapEnv(map[string]string{"WORKEY_SECRET": tc.secret}))
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
 			}
@@ -92,43 +79,42 @@ func TestParseConfigListenLoopbackAndUnix(t *testing.T) {
 	}{
 		{
 			name:    "ipv4 loopback",
-			args:    []string{"-listen", "127.0.0.1:9090", "-chrome-ws", testChromeWS},
+			args:    []string{"-listen", "127.0.0.1:9090"},
 			env:     map[string]string{"WORKEY_SECRET": testSecret},
 			wantErr: false,
 		},
 		{
 			name:    "ipv6 loopback",
-			args:    []string{"-listen", "[::1]:9090", "-chrome-ws", testChromeWS},
+			args:    []string{"-listen", "[::1]:9090"},
 			env:     map[string]string{"WORKEY_SECRET": testSecret},
 			wantErr: false,
 		},
 		{
 			name:    "localhost loopback",
-			args:    []string{"-listen", "localhost:9090", "-chrome-ws", testChromeWS},
+			args:    []string{"-listen", "localhost:9090"},
 			env:     map[string]string{"WORKEY_SECRET": testSecret},
 			wantErr: false,
 		},
 		{
 			name:    "non-loopback rejected by default",
-			args:    []string{"-listen", "0.0.0.0:9090", "-chrome-ws", testChromeWS},
+			args:    []string{"-listen", "0.0.0.0:9090"},
 			env:     map[string]string{"WORKEY_SECRET": testSecret},
 			wantErr: true,
 		},
 		{
 			name:    "empty host non-loopback rejected by default",
-			args:    []string{"-listen", ":9090", "-chrome-ws", testChromeWS},
+			args:    []string{"-listen", ":9090"},
 			env:     map[string]string{"WORKEY_SECRET": testSecret},
 			wantErr: true,
 		},
 		{
 			name:    "non-loopback allowed via flag",
-			args:    []string{"-listen", "0.0.0.0:9090", "-allow-non-loopback", "-chrome-ws", testChromeWS},
+			args:    []string{"-listen", "0.0.0.0:9090", "-allow-non-loopback"},
 			env:     map[string]string{"WORKEY_SECRET": testSecret},
 			wantErr: false,
 		},
 		{
 			name: "non-loopback allowed via env",
-			args: []string{"-chrome-ws", testChromeWS},
 			env: map[string]string{
 				"WORKEY_SECRET":             testSecret,
 				"WORKEY_LISTEN":             "0.0.0.0:9090",
@@ -138,13 +124,13 @@ func TestParseConfigListenLoopbackAndUnix(t *testing.T) {
 		},
 		{
 			name:    "unix socket allowed",
-			args:    []string{"-listen", "unix:///tmp/workey.sock", "-chrome-ws", testChromeWS},
+			args:    []string{"-listen", "unix:///tmp/workey.sock"},
 			env:     map[string]string{"WORKEY_SECRET": testSecret},
 			wantErr: false,
 		},
 		{
 			name:    "empty unix socket rejected",
-			args:    []string{"-listen", "unix://", "-chrome-ws", testChromeWS},
+			args:    []string{"-listen", "unix://"},
 			env:     map[string]string{"WORKEY_SECRET": testSecret},
 			wantErr: true,
 		},
@@ -160,134 +146,150 @@ func TestParseConfigListenLoopbackAndUnix(t *testing.T) {
 	}
 }
 
-func TestParseConfigScriptsDir(t *testing.T) {
-	dir := t.TempDir()
-	filePath := filepath.Join(dir, "not-a-dir.js")
-	if err := os.WriteFile(filePath, []byte("() => ({})"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
+func TestParseConfigSessionsAndPublicHealth(t *testing.T) {
 	cfg, err := parseConfig(
-		[]string{"-scripts-dir", dir, "-chrome-ws", testChromeWS},
-		mapEnv(map[string]string{"WORKEY_SECRET": testSecret}),
-	)
-	if err != nil {
-		t.Fatalf("valid scripts-dir failed: %v", err)
-	}
-	if cfg.ScriptsDir != dir {
-		t.Fatalf("ScriptsDir = %q, want %q", cfg.ScriptsDir, dir)
-	}
-
-	if _, err := parseConfig(
-		[]string{"-scripts-dir", filepath.Join(dir, "missing"), "-chrome-ws", testChromeWS},
-		mapEnv(map[string]string{"WORKEY_SECRET": testSecret}),
-	); err == nil {
-		t.Fatalf("expected error for missing scripts-dir")
-	}
-
-	if _, err := parseConfig(
-		[]string{"-scripts-dir", filePath, "-chrome-ws", testChromeWS},
-		mapEnv(map[string]string{"WORKEY_SECRET": testSecret}),
-	); err == nil {
-		t.Fatalf("expected error when scripts-dir points to a file")
-	}
-}
-
-func TestParseConfigMaxSlotsPacingAndPublicHealth(t *testing.T) {
-	// Valid bounds and overrides
-	cfg, err := parseConfig(
-		[]string{"-max-slots", "8", "-min-delay", "250ms", "-jitter", "750ms", "-public-health", "-chrome-ws", testChromeWS},
+		[]string{"-sessions", "/tmp/flag-sessions.jsonl", "-public-health"},
 		mapEnv(map[string]string{
 			"WORKEY_SECRET":        testSecret,
-			"WORKEY_MAX_SLOTS":     "3",
-			"WORKEY_MIN_DELAY":     "100ms",
-			"WORKEY_JITTER":        "100ms",
+			"WORKEY_SESSIONS_FILE": "/tmp/env-sessions.jsonl",
 			"WORKEY_PUBLIC_HEALTH": "false",
 		}),
 	)
 	if err != nil {
 		t.Fatalf("parseConfig failed: %v", err)
 	}
-	if cfg.MaxSlots != 8 {
-		t.Fatalf("MaxSlots = %d, want 8", cfg.MaxSlots)
-	}
-	if cfg.MinDelay != 250*time.Millisecond || cfg.Jitter != 750*time.Millisecond {
-		t.Fatalf("MinDelay/Jitter = (%v, %v), want (250ms, 750ms)", cfg.MinDelay, cfg.Jitter)
+	if cfg.SessionsFile != "/tmp/flag-sessions.jsonl" {
+		t.Fatalf("SessionsFile = %q, want /tmp/flag-sessions.jsonl", cfg.SessionsFile)
 	}
 	if !cfg.PublicHealth {
 		t.Fatalf("PublicHealth = false, want true")
 	}
 
-	// Env WORKEY_PUBLIC_HEALTH=1
 	cfg, err = parseConfig(
-		[]string{"-chrome-ws", testChromeWS},
+		nil,
 		mapEnv(map[string]string{
 			"WORKEY_SECRET":        testSecret,
+			"WORKEY_SESSIONS_FILE": "  /tmp/env-sessions.jsonl  ",
 			"WORKEY_PUBLIC_HEALTH": "1",
 		}),
 	)
-	if err != nil || !cfg.PublicHealth {
-		t.Fatalf("PublicHealth from env = (%v, %v), want (true, nil)", cfg.PublicHealth, err)
+	if err != nil {
+		t.Fatalf("parseConfig from env failed: %v", err)
+	}
+	if cfg.SessionsFile != "/tmp/env-sessions.jsonl" {
+		t.Fatalf("SessionsFile from env = %q, want /tmp/env-sessions.jsonl", cfg.SessionsFile)
+	}
+	if !cfg.PublicHealth {
+		t.Fatalf("PublicHealth from env = false, want true")
 	}
 
-	// Out-of-bounds max-slots and invalid durations
-	badCases := []struct {
-		name string
-		args []string
-		env  map[string]string
-	}{
-		{name: "slots 0", args: []string{"-max-slots", "0", "-chrome-ws", testChromeWS}, env: map[string]string{"WORKEY_SECRET": testSecret}},
-		{name: "slots 9", args: []string{"-max-slots", "9", "-chrome-ws", testChromeWS}, env: map[string]string{"WORKEY_SECRET": testSecret}},
-		{name: "env slots non-int", args: []string{"-chrome-ws", testChromeWS}, env: map[string]string{"WORKEY_SECRET": testSecret, "WORKEY_MAX_SLOTS": "abc"}},
-		{name: "bad min-delay", args: []string{"-min-delay", "soon", "-chrome-ws", testChromeWS}, env: map[string]string{"WORKEY_SECRET": testSecret}},
-		{name: "negative min-delay", args: []string{"-min-delay", "-10ms", "-chrome-ws", testChromeWS}, env: map[string]string{"WORKEY_SECRET": testSecret}},
-		{name: "bad jitter", args: []string{"-jitter", "nope", "-chrome-ws", testChromeWS}, env: map[string]string{"WORKEY_SECRET": testSecret}},
-		{name: "negative jitter", args: []string{"-jitter", "-1ms", "-chrome-ws", testChromeWS}, env: map[string]string{"WORKEY_SECRET": testSecret}},
-		{name: "bad public-health env", args: []string{"-chrome-ws", testChromeWS}, env: map[string]string{"WORKEY_SECRET": testSecret, "WORKEY_PUBLIC_HEALTH": "maybe"}},
-	}
-
-	for _, tc := range badCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := parseConfig(tc.args, mapEnv(tc.env)); err == nil {
-				t.Fatalf("expected error for %s", tc.name)
-			}
-		})
+	if _, err := parseConfig(nil, mapEnv(map[string]string{
+		"WORKEY_SECRET":        testSecret,
+		"WORKEY_PUBLIC_HEALTH": "maybe",
+	})); err == nil {
+		t.Fatalf("expected error for invalid WORKEY_PUBLIC_HEALTH")
 	}
 }
 
-func TestParseConfigDiscoverWS(t *testing.T) {
-	xdgDir := t.TempDir()
-	chromeDir := filepath.Join(xdgDir, "google-chrome")
-	if err := os.MkdirAll(chromeDir, 0o755); err != nil {
-		t.Fatal(err)
+func writeTempSessionsFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sessions.jsonl")
+	content := "{\"id\":\"s1\",\"li_at\":\"li_at_1\",\"jsessionid\":\"ajax:111\"}\n" +
+		"{\"id\":\"s2\",\"li_at\":\"li_at_2\",\"jsessionid\":\"ajax:222\"}\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write temp sessions file: %v", err)
 	}
-	portFile := filepath.Join(chromeDir, "DevToolsActivePort")
-	if err := os.WriteFile(portFile, []byte("9333\n/devtools/browser/auto-discovered\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	return path
+}
 
-	cfg, err := parseConfig(nil, mapEnv(map[string]string{
-		"WORKEY_SECRET":   testSecret,
-		"XDG_CONFIG_HOME": xdgDir,
-	}))
+func doSignedGET(t *testing.T, client *http.Client, url string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		t.Fatalf("parseConfig with DevToolsActivePort failed: %v", err)
+		t.Fatalf("new request %s: %v", url, err)
 	}
-	want := "ws://127.0.0.1:9333/devtools/browser/auto-discovered"
-	if cfg.ChromeWS != want {
-		t.Fatalf("ChromeWS = %q, want %q", cfg.ChromeWS, want)
+	server.SignRequest(req, testSecret, nil, time.Now())
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s failed: %v", url, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response %s: %v", url, err)
+	}
+	return resp.StatusCode, body
+}
+
+func assertHealthAndOperations(t *testing.T, client *http.Client, baseURL string, wantSessions int) {
+	t.Helper()
+
+	status, body := doSignedGET(t, client, baseURL+"/v1/health")
+	if status != http.StatusOK {
+		t.Fatalf("GET /v1/health status = %d, body = %s", status, body)
 	}
 
-	// Missing DevToolsActivePort without -chrome-ws must fail.
-	if _, err := parseConfig(nil, mapEnv(map[string]string{
-		"WORKEY_SECRET": testSecret,
-	})); err == nil {
-		t.Fatalf("expected error when DevToolsActivePort is missing and -chrome-ws is unset")
+	var health struct {
+		OK              bool   `json:"ok"`
+		State           string `json:"state"`
+		SessionsTotal   int    `json:"sessions_total"`
+		SessionsHealthy int    `json:"sessions_healthy"`
+		ScriptsDigest   string `json:"scripts_digest"`
+		OperationsCount int    `json:"operations_count"`
+	}
+	if err := json.Unmarshal(body, &health); err != nil {
+		t.Fatalf("decode /v1/health JSON: %v (body=%s)", err, body)
+	}
+	if !health.OK {
+		t.Fatalf("health ok = false, body = %s", body)
+	}
+	if health.State != "healthy" {
+		t.Fatalf("health state = %q, want healthy", health.State)
+	}
+	if health.SessionsTotal != wantSessions || health.SessionsHealthy != wantSessions {
+		t.Fatalf("health sessions = (%d total, %d healthy), want (%d, %d)", health.SessionsTotal, health.SessionsHealthy, wantSessions, wantSessions)
+	}
+	if health.ScriptsDigest == "" {
+		t.Fatalf("health scripts_digest is empty")
+	}
+	if health.OperationsCount != 25 {
+		t.Fatalf("health operations_count = %d, want 25", health.OperationsCount)
+	}
+
+	status, body = doSignedGET(t, client, baseURL+"/v1/operations")
+	if status != http.StatusOK {
+		t.Fatalf("GET /v1/operations status = %d, body = %s", status, body)
+	}
+
+	var opsResp struct {
+		Pack          string            `json:"pack"`
+		PackVersion   string            `json:"pack_version"`
+		ScriptsDigest string            `json:"scripts_digest"`
+		Operations    []json.RawMessage `json:"operations"`
+	}
+	if err := json.Unmarshal(body, &opsResp); err != nil {
+		t.Fatalf("decode /v1/operations JSON: %v (body=%s)", err, body)
+	}
+	if opsResp.Pack != "linkedin" {
+		t.Fatalf("operations pack = %q, want linkedin", opsResp.Pack)
+	}
+	if opsResp.PackVersion == "" {
+		t.Fatalf("operations pack_version is empty")
+	}
+	if opsResp.ScriptsDigest == "" {
+		t.Fatalf("operations scripts_digest is empty")
+	}
+	if len(opsResp.Operations) != 25 {
+		t.Fatalf("len(operations) = %d, want 25", len(opsResp.Operations))
 	}
 }
 
 func TestRunWithReadyTCPAndUnix(t *testing.T) {
-	t.Run("ephemeral TCP", func(t *testing.T) {
+	t.Run("ephemeral TCP with sessions file", func(t *testing.T) {
+		sessionsPath := writeTempSessionsFile(t)
+
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -297,7 +299,7 @@ func TestRunWithReadyTCPAndUnix(t *testing.T) {
 		go func() {
 			errCh <- runWithReady(ctx, []string{
 				"-listen", "127.0.0.1:0",
-				"-chrome-ws", testChromeWS,
+				"-sessions", sessionsPath,
 			}, mapEnv(map[string]string{
 				"WORKEY_SECRET": testSecret,
 			}), io.Discard, ready)
@@ -312,31 +314,8 @@ func TestRunWithReadyTCPAndUnix(t *testing.T) {
 			t.Fatal("timed out waiting for server ready")
 		}
 
-		req, err := http.NewRequest(http.MethodGet, "http://"+addr.String()+"/v1/health", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		server.SignRequest(req, testSecret, nil, time.Now())
-
 		client := &http.Client{Timeout: 5 * time.Second}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("GET /v1/health failed: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
-		}
-
-		var payload map[string]any
-		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-			t.Fatalf("decode health JSON: %v", err)
-		}
-		if payload["ok"] != true {
-			t.Fatalf("unexpected health payload: %v", payload)
-		}
+		assertHealthAndOperations(t, client, "http://"+addr.String(), 2)
 
 		cancel()
 		select {
@@ -349,7 +328,8 @@ func TestRunWithReadyTCPAndUnix(t *testing.T) {
 		}
 	})
 
-	t.Run("unix domain socket", func(t *testing.T) {
+	t.Run("unix domain socket with sessions file", func(t *testing.T) {
+		sessionsPath := writeTempSessionsFile(t)
 		sockPath := filepath.Join(t.TempDir(), "workey.sock")
 
 		// Create a stale socket first to verify openListener cleans it up.
@@ -357,8 +337,6 @@ func TestRunWithReadyTCPAndUnix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Close without unlink? Go unlinks on Close, so re-create via Syscall or check file creation.
-		// Actually SetUnlinkOnClose(false) preserves the stale socket file!
 		staleLn.(*net.UnixListener).SetUnlinkOnClose(false)
 		_ = staleLn.Close()
 
@@ -371,7 +349,7 @@ func TestRunWithReadyTCPAndUnix(t *testing.T) {
 		go func() {
 			errCh <- runWithReady(ctx, []string{
 				"-listen", "unix://" + sockPath,
-				"-chrome-ws", testChromeWS,
+				"-sessions", sessionsPath,
 				"-public-health",
 			}, mapEnv(map[string]string{
 				"WORKEY_SECRET": testSecret,
@@ -402,16 +380,18 @@ func TestRunWithReadyTCPAndUnix(t *testing.T) {
 				},
 			},
 		}
-		resp, err := client.Get("http://unix/v1/health")
-		if err != nil {
-			t.Fatalf("GET /v1/health over unix socket failed: %v", err)
-		}
-		defer resp.Body.Close()
 
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+		// Verify unauthenticated /v1/health succeeds when -public-health is enabled.
+		pubResp, err := client.Get("http://unix/v1/health")
+		if err != nil {
+			t.Fatalf("public GET /v1/health over unix socket failed: %v", err)
 		}
+		_ = pubResp.Body.Close()
+		if pubResp.StatusCode != http.StatusOK {
+			t.Fatalf("public /v1/health status = %d, want 200", pubResp.StatusCode)
+		}
+
+		assertHealthAndOperations(t, client, "http://unix", 2)
 
 		cancel()
 		select {

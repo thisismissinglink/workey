@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -19,19 +18,17 @@ import (
 	"time"
 
 	"github.com/clysnelzum/workey/docs"
-	"github.com/clysnelzum/workey/internal/browser"
 	"github.com/clysnelzum/workey/internal/contract"
-	"github.com/clysnelzum/workey/internal/scripts"
+	"github.com/clysnelzum/workey/internal/pool"
+	"github.com/clysnelzum/workey/internal/runtime"
 	"github.com/clysnelzum/workey/internal/server"
+	"github.com/clysnelzum/workey/internal/transport"
+	"github.com/clysnelzum/workey/packs"
 )
 
 const (
 	defaultListenAddr    = "127.0.0.1:9001"
-	defaultMaxSlots      = 2
-	minAllowedSlots      = 1
-	maxAllowedSlots      = 8
 	minSecretLength      = 32
-	linkedInBaseURL      = "https://www.linkedin.com"
 	readHeaderTimeout    = 10 * time.Second
 	writeTimeout         = 95 * time.Second
 	gracefulShutdownWait = 10 * time.Second
@@ -41,11 +38,7 @@ type config struct {
 	Listen           string
 	AllowNonLoopback bool
 	Secret           string
-	ChromeWS         string
-	ScriptsDir       string
-	MaxSlots         int
-	MinDelay         time.Duration
-	Jitter           time.Duration
+	SessionsFile     string
 	PublicHealth     bool
 }
 
@@ -74,39 +67,43 @@ func runWithReady(ctx context.Context, args []string, getenv func(string) string
 		return err
 	}
 
-	var overrideFS fs.FS
-	if cfg.ScriptsDir != "" {
-		overrideFS = os.DirFS(cfg.ScriptsDir)
-	}
-	reg, err := scripts.NewRegistry(overrideFS)
+	pack, err := runtime.LoadPack(packs.Embedded, "linkedin")
 	if err != nil {
-		return fmt.Errorf("initialize scripts registry: %w", err)
+		return fmt.Errorf("load pack: %w", err)
 	}
 
-	drv, err := browser.New(
-		cfg.ChromeWS,
-		browser.WithAuthGuard(reg.AuthGuard()),
-		browser.WithMaxSlots(cfg.MaxSlots),
-		browser.WithPacing(cfg.MinDelay, cfg.Jitter),
-		browser.WithLogger(logger),
-	)
+	engine, err := runtime.NewEngine(pack)
 	if err != nil {
-		return fmt.Errorf("initialize browser driver: %w", err)
+		return fmt.Errorf("initialize runtime engine: %w", err)
 	}
-	defer func() {
-		_ = drv.Close()
-	}()
 
-	exec := contract.NewExecutor(drv, reg, contract.DefaultRegistry(), linkedInBaseURL)
+	var sessions []pool.Session
+	if cfg.SessionsFile != "" {
+		sessions, err = pool.LoadFile(cfg.SessionsFile)
+		if err != nil {
+			return fmt.Errorf("load sessions file %q: %w", cfg.SessionsFile, err)
+		}
+	}
+	sessPool := pool.New(sessions)
 
+	factory := func(proxyURL string) (transport.Client, error) {
+		if proxyURL == "" {
+			return transport.NewTLSClient()
+		}
+		return transport.NewTLSClient(transport.WithProxy(proxyURL))
+	}
+
+	exec := contract.NewExecutor(engine, sessPool, factory)
+
+	manifest := pack.Manifest()
 	handler, err := server.New(server.Config{
-		Secret:        cfg.Secret,
-		Executor:      exec,
-		Health:        drv,
-		ScriptsDigest: reg.CombinedDigest(),
-		OpenAPISpec:   docs.OpenAPISpec,
-		PublicHealth:  cfg.PublicHealth,
-		Logger:        logger,
+		Secret:       cfg.Secret,
+		Executor:     exec,
+		PackName:     manifest.Name,
+		PackVersion:  manifest.Version,
+		OpenAPISpec:  docs.OpenAPISpec,
+		PublicHealth: cfg.PublicHealth,
+		Logger:       logger,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize server: %w", err)
@@ -124,7 +121,14 @@ func runWithReady(ctx context.Context, args []string, getenv func(string) string
 		WriteTimeout:      writeTimeout,
 	}
 
-	logger.Info("workey listening", "addr", ln.Addr().String(), "scripts_digest", reg.CombinedDigest())
+	logger.Info(
+		"workey listening",
+		"addr", ln.Addr().String(),
+		"pack", manifest.Name,
+		"pack_version", manifest.Version,
+		"sessions", len(sessions),
+		"scripts_digest", pack.CombinedDigest(),
+	)
 	if ready != nil {
 		ready <- ln.Addr()
 	}
@@ -175,37 +179,13 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		return config{}, err
 	}
 
-	maxSlotsDefault := defaultMaxSlots
-	if v := strings.TrimSpace(getenv("WORKEY_MAX_SLOTS")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return config{}, fmt.Errorf("invalid WORKEY_MAX_SLOTS %q: %w", v, err)
-		}
-		maxSlotsDefault = n
-	}
-
-	minDelayDefault := "0"
-	if v := strings.TrimSpace(getenv("WORKEY_MIN_DELAY")); v != "" {
-		minDelayDefault = v
-	}
-
-	jitterDefault := "0"
-	if v := strings.TrimSpace(getenv("WORKEY_JITTER")); v != "" {
-		jitterDefault = v
-	}
-
 	var cfg config
-	var minDelayRaw, jitterRaw string
 
 	fs := flag.NewFlagSet("workey", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&cfg.Listen, "listen", listenDefault, "listen address (loopback host:port or unix:///path/to/workey.sock)")
 	fs.BoolVar(&cfg.AllowNonLoopback, "allow-non-loopback", allowNonLoopbackDefault, "allow non-loopback TCP listen addresses")
-	fs.StringVar(&cfg.ChromeWS, "chrome-ws", strings.TrimSpace(getenv("WORKEY_CHROME_WS")), "Chrome DevTools browser WebSocket URL")
-	fs.StringVar(&cfg.ScriptsDir, "scripts-dir", strings.TrimSpace(getenv("WORKEY_SCRIPTS_DIR")), "optional directory of override JS scripts")
-	fs.IntVar(&cfg.MaxSlots, "max-slots", maxSlotsDefault, "maximum concurrent browser slots (1..8)")
-	fs.StringVar(&minDelayRaw, "min-delay", minDelayDefault, "minimum navigation pacing delay (duration)")
-	fs.StringVar(&jitterRaw, "jitter", jitterDefault, "maximum random pacing jitter (duration)")
+	fs.StringVar(&cfg.SessionsFile, "sessions", strings.TrimSpace(getenv("WORKEY_SESSIONS_FILE")), "path to sessions.jsonl file")
 	fs.BoolVar(&cfg.PublicHealth, "public-health", publicHealthDefault, "allow unauthenticated GET /v1/health")
 
 	if err := fs.Parse(args); err != nil {
@@ -225,38 +205,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		return config{}, err
 	}
 
-	if cfg.MaxSlots < minAllowedSlots || cfg.MaxSlots > maxAllowedSlots {
-		return config{}, fmt.Errorf("max-slots must be between %d and %d, got %d", minAllowedSlots, maxAllowedSlots, cfg.MaxSlots)
-	}
-
-	cfg.MinDelay, err = parseNonNegativeDuration("min-delay", minDelayRaw)
-	if err != nil {
-		return config{}, err
-	}
-	cfg.Jitter, err = parseNonNegativeDuration("jitter", jitterRaw)
-	if err != nil {
-		return config{}, err
-	}
-
-	cfg.ScriptsDir = strings.TrimSpace(cfg.ScriptsDir)
-	if cfg.ScriptsDir != "" {
-		info, err := os.Stat(cfg.ScriptsDir)
-		if err != nil {
-			return config{}, fmt.Errorf("scripts-dir %q: %w", cfg.ScriptsDir, err)
-		}
-		if !info.IsDir() {
-			return config{}, fmt.Errorf("scripts-dir %q is not a directory", cfg.ScriptsDir)
-		}
-	}
-
-	cfg.ChromeWS = strings.TrimSpace(cfg.ChromeWS)
-	if cfg.ChromeWS == "" {
-		wsURL, err := browser.DiscoverWS(getenv)
-		if err != nil {
-			return config{}, fmt.Errorf("discover chrome websocket: %w", err)
-		}
-		cfg.ChromeWS = wsURL
-	}
+	cfg.SessionsFile = strings.TrimSpace(cfg.SessionsFile)
 
 	return cfg, nil
 }
@@ -274,21 +223,6 @@ func parseBoolEnv(name, raw string) (bool, error) {
 	default:
 		return false, fmt.Errorf("invalid boolean value %q for %s (expected 1, 0, true, or false)", raw, name)
 	}
-}
-
-func parseNonNegativeDuration(name, raw string) (time.Duration, error) {
-	v := strings.TrimSpace(raw)
-	if v == "" {
-		return 0, nil
-	}
-	d, err := time.ParseDuration(v)
-	if err != nil {
-		return 0, fmt.Errorf("invalid %s %q: %w", name, raw, err)
-	}
-	if d < 0 {
-		return 0, fmt.Errorf("%s must be non-negative, got %s", name, d)
-	}
-	return d, nil
 }
 
 func validateListenAddr(addr string, allowNonLoopback bool) error {

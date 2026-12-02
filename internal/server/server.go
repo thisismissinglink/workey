@@ -8,39 +8,39 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/clysnelzum/workey/internal/browser"
 	"github.com/clysnelzum/workey/internal/contract"
+	"github.com/clysnelzum/workey/internal/pool"
 )
 
 const minSecretLength = 32
 
-// Executor executes declarative operations and lists registered operation metadata.
+// Executor executes provider pack operations, manages ephemeral user sessions,
+// and reports pack and session pool metadata.
 type Executor interface {
 	Execute(ctx context.Context, req contract.ExecuteRequest) (contract.ExecuteResult, error)
-	Login(ctx context.Context, force bool) (contract.ExecuteResult, error)
+	RegisterSession(ctx context.Context, sess pool.Session, ttl time.Duration) (string, json.RawMessage, error)
+	DeleteSession(id string) bool
 	Operations() []contract.OperationInfo
-}
-
-// HealthProvider reports the current browser debugger connectivity and slot utilization.
-type HealthProvider interface {
-	Health() browser.HealthStatus
+	Health() pool.Health
+	ScriptsDigest() string
 }
 
 // Config configures the HTTP / Unix-socket API server.
 type Config struct {
-	Secret        string
-	Executor      Executor
-	Health        HealthProvider
-	ScriptsDigest string
-	OpenAPISpec   []byte
-	PublicHealth  bool
-	Media         *MediaFetcher
-	Logger        *slog.Logger
-	Now           func() time.Time
+	Secret       string
+	Executor     Executor
+	PackName     string
+	PackVersion  string
+	OpenAPISpec  []byte
+	PublicHealth bool
+	Media        *MediaFetcher
+	Logger       *slog.Logger
+	Now          func() time.Time
 }
 
 type apiError struct {
@@ -74,12 +74,12 @@ type errorBody struct {
 }
 
 type server struct {
-	executor      Executor
-	health        HealthProvider
-	scriptsDigest string
-	openAPISpec   []byte
-	media         *MediaFetcher
-	logger        *slog.Logger
+	executor    Executor
+	packName    string
+	packVersion string
+	openAPISpec []byte
+	media       *MediaFetcher
+	logger      *slog.Logger
 }
 
 // New validates cfg and constructs the authenticated HTTP handler for all /v1 routes.
@@ -104,12 +104,12 @@ func New(cfg Config) (http.Handler, error) {
 	}
 
 	s := &server{
-		executor:      cfg.Executor,
-		health:        cfg.Health,
-		scriptsDigest: cfg.ScriptsDigest,
-		openAPISpec:   bytes.Clone(cfg.OpenAPISpec),
-		media:         media,
-		logger:        logger,
+		executor:    cfg.Executor,
+		packName:    cfg.PackName,
+		packVersion: cfg.PackVersion,
+		openAPISpec: bytes.Clone(cfg.OpenAPISpec),
+		media:       media,
+		logger:      logger,
 	}
 
 	authed := withHMACAuth(cfg.Secret, cfg.PublicHealth, now, http.HandlerFunc(s.route))
@@ -138,18 +138,30 @@ func (s *server) route(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleExecute(w, r)
-	case "/v1/login":
+	case "/v1/sessions":
 		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
-		s.handleLogin(w, r)
+		s.handleCreateSession(w, r)
 	case "/v1/media":
 		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		s.handleMedia(w, r)
 	default:
-		writeError(w, http.StatusNotFound, "not_found", "route not found", false)
+		if strings.HasPrefix(r.URL.Path, "/v1/sessions/") {
+			id := strings.TrimPrefix(r.URL.Path, "/v1/sessions/")
+			if id == "" || strings.Contains(id, "/") {
+				writeError(w, http.StatusNotFound, contract.CodeNotFound, "route not found", false)
+				return
+			}
+			if !requireMethod(w, r, http.MethodDelete) {
+				return
+			}
+			s.handleDeleteSession(w, r, id)
+			return
+		}
+		writeError(w, http.StatusNotFound, contract.CodeNotFound, "route not found", false)
 	}
 }
 
@@ -163,32 +175,35 @@ func requireMethod(w http.ResponseWriter, r *http.Request, expected string) bool
 }
 
 func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	var status browser.HealthStatus
-	if s.health != nil {
-		status = s.health.Health()
-	}
+	h := s.executor.Health()
 	state := "degraded"
-	if status.Connected {
+	if h.Total == 0 || h.Healthy > 0 {
 		state = "healthy"
 	}
 
 	ops := s.executor.Operations()
 	writeJSON(w, http.StatusOK, struct {
-		OK              bool   `json:"ok"`
-		State           string `json:"state"`
-		ChromeConnected bool   `json:"chrome_connected"`
-		SlotsBusy       int    `json:"slots_busy"`
-		SlotsMax        int    `json:"slots_max"`
-		ScriptsDigest   string `json:"scripts_digest"`
-		OperationsCount int    `json:"operations_count"`
+		OK                bool   `json:"ok"`
+		State             string `json:"state"`
+		SessionsTotal     int    `json:"sessions_total"`
+		SessionsHealthy   int    `json:"sessions_healthy"`
+		SessionsCooldown  int    `json:"sessions_cooldown"`
+		SessionsUnhealthy int    `json:"sessions_unhealthy"`
+		ActiveLeases      int    `json:"active_leases"`
+		UserSessions      int    `json:"user_sessions"`
+		ScriptsDigest     string `json:"scripts_digest"`
+		OperationsCount   int    `json:"operations_count"`
 	}{
-		OK:              true,
-		State:           state,
-		ChromeConnected: status.Connected,
-		SlotsBusy:       status.SlotsBusy,
-		SlotsMax:        status.SlotsMax,
-		ScriptsDigest:   s.scriptsDigest,
-		OperationsCount: len(ops),
+		OK:                true,
+		State:             state,
+		SessionsTotal:     h.Total,
+		SessionsHealthy:   h.Healthy,
+		SessionsCooldown:  h.Cooldown,
+		SessionsUnhealthy: h.Unhealthy,
+		ActiveLeases:      h.ActiveLeases,
+		UserSessions:      h.UserSessions,
+		ScriptsDigest:     s.executor.ScriptsDigest(),
+		OperationsCount:   len(ops),
 	})
 }
 
@@ -209,10 +224,14 @@ func (s *server) handleOperations(w http.ResponseWriter, _ *http.Request) {
 		ops = []contract.OperationInfo{}
 	}
 	writeJSON(w, http.StatusOK, struct {
+		Pack          string                   `json:"pack"`
+		PackVersion   string                   `json:"pack_version"`
 		ScriptsDigest string                   `json:"scripts_digest"`
 		Operations    []contract.OperationInfo `json:"operations"`
 	}{
-		ScriptsDigest: s.scriptsDigest,
+		Pack:          s.packName,
+		PackVersion:   s.packVersion,
+		ScriptsDigest: s.executor.ScriptsDigest(),
 		Operations:    ops,
 	})
 }
@@ -221,6 +240,10 @@ func (s *server) handleExecute(w http.ResponseWriter, r *http.Request) {
 	var req contract.ExecuteRequest
 	if err := decodeJSONBody(r.Body, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, contract.CodeInvalidParams, err.Error(), false)
+		return
+	}
+	if strings.TrimSpace(req.Operation) == "" {
+		writeError(w, http.StatusBadRequest, contract.CodeInvalidParams, "operation is required", false)
 		return
 	}
 
@@ -232,21 +255,71 @@ func (s *server) handleExecute(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Force bool `json:"force"`
+		LiAt       string `json:"li_at"`
+		JSESSIONID string `json:"jsessionid"`
+		BCookie    string `json:"bcookie,omitempty"`
+		BSCookie   string `json:"bscookie,omitempty"`
+		Proxy      string `json:"proxy"`
+		UserAgent  string `json:"user_agent"`
+		TTLSeconds int64  `json:"ttl_seconds"`
 	}
-	if err := decodeJSONBody(r.Body, &req, true); err != nil {
+	if err := decodeJSONBody(r.Body, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, contract.CodeInvalidParams, err.Error(), false)
 		return
 	}
+	if strings.TrimSpace(req.LiAt) == "" || strings.TrimSpace(req.JSESSIONID) == "" {
+		writeError(w, http.StatusBadRequest, contract.CodeInvalidParams, "li_at and jsessionid are required", false)
+		return
+	}
 
-	res, err := s.executor.Login(r.Context(), req.Force)
+	var ttl time.Duration
+	if req.TTLSeconds > 0 {
+		const maxTTLSeconds = math.MaxInt64 / int64(time.Second)
+		if req.TTLSeconds > maxTTLSeconds {
+			writeError(w, http.StatusBadRequest, contract.CodeInvalidParams, "ttl_seconds exceeds maximum duration", false)
+			return
+		}
+		ttl = time.Duration(req.TTLSeconds) * time.Second
+	}
+
+	sess := pool.Session{
+		LiAt:       req.LiAt,
+		JSESSIONID: req.JSESSIONID,
+		BCookie:    req.BCookie,
+		BSCookie:   req.BSCookie,
+		Proxy:      req.Proxy,
+		UserAgent:  req.UserAgent,
+	}
+	sessionID, account, err := s.executor.RegisterSession(r.Context(), sess, ttl)
 	if err != nil {
 		writeMappedContractError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	if len(account) == 0 {
+		account = json.RawMessage("{}")
+	}
+
+	writeJSON(w, http.StatusCreated, struct {
+		SessionID string          `json:"session_id"`
+		Account   json.RawMessage `json:"account"`
+	}{
+		SessionID: sessionID,
+		Account:   account,
+	})
+}
+
+func (s *server) handleDeleteSession(w http.ResponseWriter, _ *http.Request, id string) {
+	if !s.executor.DeleteSession(id) {
+		writeError(w, http.StatusNotFound, contract.CodeSessionNotFound, "session not found", false)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Deleted bool `json:"deleted"`
+	}{
+		Deleted: true,
+	})
 }
 
 func (s *server) handleMedia(w http.ResponseWriter, r *http.Request) {

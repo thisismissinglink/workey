@@ -1,6 +1,6 @@
 # workey
 
-`workey` is a standalone, contract-driven, pluggable browser execution worker. It exposes a local HMAC-authenticated HTTP/Unix-socket API that validates declarative operation contracts in Go, drives an existing Chrome/Chromium session over Chrome DevTools Protocol (CDP), and runs contract-validated JavaScript extractors.
+`workey` v2 is a standalone, zero-browser LinkedIn execution worker written in Go. It exposes a local HMAC-authenticated HTTP/Unix-socket API that executes embedded JavaScript provider packs inside a `dop251/goja` VM pool over pure-Go HTTP/2 with Chrome TLS fingerprint impersonation and a Nitter-style `sessions.jsonl` credential pool with circuit-breaker failover.
 
 ## Architecture
 
@@ -8,36 +8,40 @@
 Caller (HTTP / Unix Socket + HMAC-SHA256)
   │
   ▼
-internal/server       ──► HMAC-SHA256 auth (±60s window), media relay, /v1/* routing
+internal/server       ──► HMAC-SHA256 auth (±60s window), /v1/* routing, *.licdn.com media relay
   │
   ▼
-internal/contract     ──► 30 declarative operation specs, param validation, result contracts
+internal/contract     ──► Operation execution, auth routing (none / pool / user), error mapping
   │
-  ├──► internal/scripts   ──► 25 embedded JS extractors + -scripts-dir runtime overlay & SHA-256 digests
-  │
-  └──► internal/browser   ──► Loopback Chrome CDP driver, DevToolsActivePort discovery, slot pool, auth guard
+  ├──► internal/runtime   ──► Embedded JS packs (packs/linkedin) + sync.Pool of compiled goja VMs
+  ├──► internal/pool      ──► Nitter-style sessions.jsonl pool (circuit breaker) + user sessions
+  └──► internal/transport ──► Pure-Go HTTP/2 client with Chrome TLS impersonation & proxy cache
 ```
 
-- **Thin Go core, pluggable JS extractors**: All parameter validation, URL building, slot concurrency, origin allowlisting, auth-wall detection, and JSON result validation live in Go (`internal/contract`, `internal/browser`). DOM/page extraction lives in self-contained JavaScript modules (`internal/scripts/*.js`) that can be overridden at runtime without recompiling.
-- **Zero-trust local boundary**: Listens on loopback TCP (`127.0.0.1:9001`) or a `0600` Unix domain socket by default, enforces `WORKEY_SECRET` (minimum 32 characters) HMAC-SHA256 signing on requests, restricts Chrome CDP to loopback WebSocket endpoints, and restricts navigation to allowlisted origins.
+- **Zero browser / zero CDP (~30 MB RAM)**: No Chrome/Chromium binary, no DevTools WebSocket, and no DOM polling.
+- **Chrome TLS & HTTP/2 impersonation**: Uses `github.com/bogdanfinn/tls-client` (`Chrome_154`) with HTTP/3 disabled, explicit redirect handling, and Chrome-matched header ordering.
+- **Embedded `goja` VM pool**: `packs/linkedin` is compiled into the binary (`packs/embed.go`). Each request runs `buildRequest(params, ctx)` and `parseResponse(res, params, ctx)` on a `sync.Pool` of pre-compiled `goja` runtimes.
+- **Nitter-style `sessions.jsonl` pool with circuit breaker**: `auth: "pool"` operations lease the least-busy healthy account from `sessions.jsonl`, automatically fail over across up to 3 accounts on `429`/`999`/`401`/`403`, and apply exponential cooldowns (60s → 30m) or 15m auth quarantines.
+- **Two-tier + guest auth model**:
+  - `auth: "none"` — Public guest endpoints (`jobs.search`, `jobs.get`) with no cookies required.
+  - `auth: "pool"` — Shared scraping operations rotated across `sessions.jsonl` (or overridden with `session_id`).
+  - `auth: "user"` — Personal account operations (`auth.me`, `feed.list`, `jobs.tracker`, `notifications.list`, `network.*`, `messaging.conversations`) using ephemeral sessions registered via `POST /v1/sessions`.
 
 ## Quickstart
 
-### 1. Build the single binary
+### 1. Build the binary
 
 ```bash
 go build -o workey ./cmd/workey
 ```
 
-### 2. Start Chrome/Chromium with remote debugging enabled
+### 2. Create `sessions.jsonl` (optional for `auth: "none"` / `auth: "user"` only)
 
-If `-chrome-ws` / `WORKEY_CHROME_WS` is omitted, `workey` automatically discovers `DevToolsActivePort` from:
-- `$XDG_CONFIG_HOME/google-chrome/DevToolsActivePort`
-- `$HOME/.config/google-chrome/DevToolsActivePort`
-- `$HOME/.config/chromium/DevToolsActivePort`
+Each line is a JSON object representing one pooled LinkedIn account. Assigning each account its own dedicated static residential/ISP proxy is strongly recommended:
 
-```bash
-google-chrome --remote-debugging-port=9222
+```jsonl
+{"id":"acct-us-01","li_at":"AQED...","jsessionid":"ajax:1111111111111111111","proxy":"http://user:pass@us-res-01.example:8080"}
+{"id":"acct-eu-01","li_at":"AQED...","jsessionid":"ajax:2222222222222222222","proxy":"socks5://user:pass@eu-res-01.example:1080"}
 ```
 
 ### 3. Run `workey`
@@ -46,30 +50,21 @@ google-chrome --remote-debugging-port=9222
 
 ```bash
 export WORKEY_SECRET="$(openssl rand -hex 32)"
-./workey
+
+# Listen on loopback TCP (default 127.0.0.1:9001):
+./workey -sessions sessions.jsonl -listen 127.0.0.1:9001
+
+# Or listen on a 0600 Unix domain socket:
+./workey -sessions sessions.jsonl -listen unix:///run/workey/workey.sock
 ```
 
-### Configuration (Flags & Environment Variables)
+## Example Signed Requests
 
-| Flag | Environment Variable | Default | Description |
-| --- | --- | --- | --- |
-| — | `WORKEY_SECRET` | *(required)* | Shared HMAC-SHA256 signing secret (minimum 32 characters). |
-| `-listen` | `WORKEY_LISTEN` | `127.0.0.1:9001` | Listen address (`host:port` or `unix:///path/to/workey.sock`). |
-| `-allow-non-loopback` | `WORKEY_ALLOW_NON_LOOPBACK` | `false` | Allow binding TCP listeners to non-loopback addresses (`1`/`true`). |
-| `-chrome-ws` | `WORKEY_CHROME_WS` | *(auto-discover)* | Explicit loopback Chrome CDP URL (`ws://127.0.0.1:<port>/devtools/browser/<id>`). |
-| `-scripts-dir` | `WORKEY_SCRIPTS_DIR` | `""` | Directory of `*.js` files overlaying or extending embedded extractors. |
-| `-max-slots` | `WORKEY_MAX_SLOTS` | `2` | Maximum concurrent browser execution slots (`1..8`). |
-| `-min-delay` | `WORKEY_MIN_DELAY` | `0` | Minimum pacing delay before tab navigation (e.g., `250ms`). |
-| `-jitter` | `WORKEY_JITTER` | `0` | Maximum random pacing jitter added to `-min-delay` (e.g., `500ms`). |
-| `-public-health` | `WORKEY_PUBLIC_HEALTH` | `false` | Allow unauthenticated `GET /v1/health` (`1`/`true`). |
-
-## Example Signed Request (`POST /v1/execute`)
-
-Requests are signed with `X-Workey-Timestamp` (Unix seconds, ±60s window) and `X-Workey-Signature` (`sha256=<hex>` over `METHOD\nPATH\nTIMESTAMP\nSHA256_HEX(BODY)`):
+Requests are signed with `X-Workey-Timestamp` (Unix seconds, ±60s replay window) and `X-Workey-Signature` (`sha256=<hex>` over `METHOD\nPATH\nTIMESTAMP\nSHA256_HEX(BODY)`):
 
 ```bash
 TS="$(date +%s)"
-BODY='{"operation":"profile.get","params":{"slug":"ada-lovelace"}}'
+BODY='{"operation":"jobs.search","params":{"q":"golang engineer","workplace":"remote"}}'
 BODY_HASH="$(printf '%s' "$BODY" | sha256sum | awk '{print $1}')"
 CANONICAL="$(printf 'POST\n/v1/execute\n%s\n%s' "$TS" "$BODY_HASH")"
 SIG="$(printf '%s' "$CANONICAL" | openssl dgst -sha256 -hmac "$WORKEY_SECRET" -hex | awk '{print $NF}')"
@@ -81,26 +76,36 @@ curl -sS -X POST "http://127.0.0.1:9001/v1/execute" \
   -d "$BODY"
 ```
 
-See [docs/protocol.md](./docs/protocol.md) for the full wire protocol, all 30 operations, and error semantics, and [docs/openapi.json](./docs/openapi.json) for the OpenAPI 3.1.0 specification (also served at `GET /v1/openapi.json`).
+### Endpoints
 
-## Swapping JS Extractors at Runtime (`-scripts-dir`)
+| Method & Path | Purpose |
+| --- | --- |
+| `GET /v1/health` | Worker readiness, session pool counters, active leases, user sessions, and pack digest |
+| `GET /v1/openapi.json` | Embedded OpenAPI 3.1.0 specification |
+| `GET /v1/operations` | Loaded pack metadata and all operations (`auth`, `script`, `script_digest`, `params`) |
+| `POST /v1/execute` | Execute a pack operation (`{ operation, params?, session_id? }`) |
+| `POST /v1/sessions` | Validate and register an ephemeral in-memory user session (`{ li_at, jsessionid, proxy?, user_agent?, ttl_seconds? }`) |
+| `DELETE /v1/sessions/{id}` | Revoke an ephemeral user session |
+| `POST /v1/media` | SSRF-safe `*.licdn.com` HTTPS media relay |
 
-Every operation maps to a `<script_id>.js` extractor compiled into the binary. To hot-fix or customize an extractor without rebuilding Go:
+See [docs/protocol.md](./docs/protocol.md) for the complete v2 wire protocol, all 25 LinkedIn operations, provider pack contract, and error codes, and [docs/openapi.json](./docs/openapi.json) for the OpenAPI 3.1.0 schema.
+
+## Updating LinkedIn Extractors
+
+All LinkedIn request builders and response parsers live in `packs/linkedin/`:
+
+- `packs/linkedin/manifest.json` — Declares operation names, `auth` modes (`none` | `pool` | `user`), script filenames, descriptions, and parameter metadata.
+- `packs/linkedin/common.js` — Shared helpers (`lib.assertStatus`, `lib.parseJSON`, `lib.indexIncluded`, HTML decoding, parameter validators, and standard headers).
+- `packs/linkedin/*.js` — Operation handlers registered via `register(name, { buildRequest, parseResponse })`.
+
+To update or add an extractor:
+
+1. Edit `packs/linkedin/*.js` and (if adding/changing operations or parameters) `packs/linkedin/manifest.json`.
+2. Run the Node.js pack unit tests and the Go test suite with the race detector:
 
 ```bash
-mkdir -p ./override-scripts
-cp internal/scripts/profile.js ./override-scripts/profile.js
-# Edit ./override-scripts/profile.js, then start workey with -scripts-dir:
-./workey -scripts-dir ./override-scripts
-```
-
-`workey` overlays every non-empty `*.js` file found in `-scripts-dir` over the embedded scripts, recomputes per-script and combined `sha256:<hex>` digests, and reports the updated digests in `GET /v1/health`, `GET /v1/operations`, and `POST /v1/execute` responses.
-
-## Testing
-
-Run the Go unit/race suite and the Node DOM extractor tests:
-
-```bash
-go test -race ./...
 node --test tests/*.test.cjs
+go test -race ./...
 ```
+
+3. Rebuild the binary (`go build -o workey ./cmd/workey`) so `packs/embed.go` embeds the updated pack.

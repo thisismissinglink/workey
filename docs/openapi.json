@@ -2,9 +2,9 @@
   "openapi": "3.1.0",
   "info": {
     "title": "workey Wire Protocol API",
-    "version": "1.0.0",
-    "summary": "Contract-driven, pluggable browser execution worker HTTP API",
-    "description": "workey is a standalone, contract-driven browser execution worker that drives an authenticated Chrome/Chromium session over Chrome DevTools Protocol (CDP) and executes pluggable, contract-validated JavaScript extractors. Communication takes place over loopback TCP (default 127.0.0.1:9001) or a Unix domain socket with HMAC-SHA256 request authentication."
+    "version": "2.0.0",
+    "summary": "Pure-Go HTTP/2 worker with Chrome TLS impersonation, embedded goja JS pack runtime, and pooled session circuit breaker",
+    "description": "workey v2 is a standalone, zero-browser execution worker that communicates directly with upstream targets over pure-Go HTTP/2 with Chrome TLS fingerprint impersonation, executes embedded JavaScript provider packs inside an isolated dop251/goja VM pool, and rotates pooled credentials from sessions.jsonl with a circuit breaker. Communication takes place over loopback TCP (default 127.0.0.1:9001) or a Unix domain socket with HMAC-SHA256 request authentication."
   },
   "servers": [
     {
@@ -15,11 +15,15 @@
   "tags": [
     {
       "name": "System",
-      "description": "Worker health, OpenAPI discovery, and operation introspection"
+      "description": "Worker health, OpenAPI discovery, and pack operation introspection"
     },
     {
       "name": "Execution",
-      "description": "Contract-validated browser operation execution, login flow, and authenticated media retrieval"
+      "description": "Provider pack operation execution and SSRF-safe media relay"
+    },
+    {
+      "name": "Sessions",
+      "description": "Ephemeral in-memory user session registration and revocation"
     }
   ],
   "security": [
@@ -33,8 +37,8 @@
       "get": {
         "tags": ["System"],
         "operationId": "getHealth",
-        "summary": "Check worker and browser debugger health",
-        "description": "Returns the worker readiness state, Chrome CDP WebSocket connectivity, browser execution slot utilization, combined script digest, and registered operation count. Requires HMAC authentication by default; unauthenticated access is permitted when -public-health / WORKEY_PUBLIC_HEALTH=1 is enabled.",
+        "summary": "Check worker and session pool health",
+        "description": "Returns the worker readiness state, session pool counters (total, healthy, cooldown, unhealthy, active leases, ephemeral user sessions), combined pack script digest, and registered operation count. Requires HMAC authentication by default; unauthenticated access is permitted when -public-health / WORKEY_PUBLIC_HEALTH=1 is enabled.",
         "security": [
           {
             "WorkeyTimestamp": [],
@@ -67,7 +71,7 @@
         "tags": ["System"],
         "operationId": "getOpenAPISpec",
         "summary": "Retrieve embedded OpenAPI 3.1.0 specification",
-        "description": "Serves the embedded OpenAPI 3.1.0 JSON contract describing all workey endpoints, authentication headers, schemas, and error codes.",
+        "description": "Serves the embedded OpenAPI 3.1.0 JSON contract describing all workey v2 endpoints, HMAC authentication headers, schemas, and error codes.",
         "responses": {
           "200": {
             "description": "OpenAPI 3.1.0 JSON document",
@@ -92,11 +96,11 @@
       "get": {
         "tags": ["System"],
         "operationId": "listOperations",
-        "summary": "List registered declarative operations",
-        "description": "Returns sorted metadata for every registered operation contract, including script ID, current SHA-256 script digest, rendered-tab requirement, and parameter specifications.",
+        "summary": "List loaded provider pack operations",
+        "description": "Returns metadata for every operation declared in the active provider pack manifest, including pack name and version, authentication mode (none, pool, or user), script filename, SHA-256 script digest, description, and parameter definitions.",
         "responses": {
           "200": {
-            "description": "Registered operation catalog and active script digests",
+            "description": "Loaded provider pack catalog and active script digests",
             "content": {
               "application/json": {
                 "schema": {
@@ -118,8 +122,8 @@
       "post": {
         "tags": ["Execution"],
         "operationId": "executeOperation",
-        "summary": "Execute a registered browser operation",
-        "description": "Validates the operation name and parameters against the declarative contract, navigates a Chrome tab via CDP, evaluates the active JavaScript extractor (embedded or overridden via -scripts-dir), validates the JSON output contract, and returns structured results.",
+        "summary": "Execute a provider pack operation",
+        "description": "Builds the upstream HTTP request in the goja VM pool via buildRequest(params, ctx), routes credentials according to the operation's auth mode (none, pool with circuit-breaker retry across up to 3 sessions, or user via session_id), sends the request over Chrome-fingerprinted HTTP/2, and transforms the response via parseResponse(res, params, ctx).",
         "requestBody": {
           "required": true,
           "content": {
@@ -128,8 +132,19 @@
                 "$ref": "#/components/schemas/ExecuteRequest"
               },
               "examples": {
-                "profileGet": {
-                  "summary": "Read a profile by slug",
+                "jobsSearchGuest": {
+                  "summary": "Guest job search (auth: none)",
+                  "value": {
+                    "operation": "jobs.search",
+                    "params": {
+                      "q": "golang engineer",
+                      "workplace": "remote",
+                      "posted_within": "week"
+                    }
+                  }
+                },
+                "profileGetPool": {
+                  "summary": "Read a profile using the session pool (auth: pool)",
                   "value": {
                     "operation": "profile.get",
                     "params": {
@@ -137,15 +152,14 @@
                     }
                   }
                 },
-                "jobsSearch": {
-                  "summary": "Search remote Go jobs posted in the last week",
+                "feedListUser": {
+                  "summary": "Read home feed using a user session (auth: user)",
                   "value": {
-                    "operation": "jobs.list",
+                    "operation": "feed.list",
+                    "session_id": "usr_0123456789abcdef0123456789abcdef",
                     "params": {
-                      "q": "golang engineer",
-                      "posted_within": "week",
-                      "workplace": ["remote"],
-                      "page": 1
+                      "count": 20,
+                      "sort": "recent"
                     }
                   }
                 }
@@ -155,7 +169,7 @@
         },
         "responses": {
           "200": {
-            "description": "Operation executed and validated successfully",
+            "description": "Operation executed and parsed successfully",
             "content": {
               "application/json": {
                 "schema": {
@@ -168,7 +182,7 @@
             "$ref": "#/components/responses/InvalidParams"
           },
           "401": {
-            "$ref": "#/components/responses/Unauthorized"
+            "$ref": "#/components/responses/ExecuteUnauthorized"
           },
           "404": {
             "$ref": "#/components/responses/OperationOrTargetNotFound"
@@ -180,16 +194,16 @@
             "$ref": "#/components/responses/PayloadTooLarge"
           },
           "429": {
-            "$ref": "#/components/responses/Busy"
+            "$ref": "#/components/responses/RateLimited"
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
           },
           "502": {
-            "$ref": "#/components/responses/ContractViolation"
+            "$ref": "#/components/responses/ContractOrUpstreamError"
           },
           "503": {
-            "$ref": "#/components/responses/AuthOrDebuggerUnavailable"
+            "$ref": "#/components/responses/NoAvailableSession"
           },
           "504": {
             "$ref": "#/components/responses/Timeout"
@@ -197,43 +211,35 @@
         }
       }
     },
-    "/v1/login": {
+    "/v1/sessions": {
       "post": {
-        "tags": ["Execution"],
-        "operationId": "loginSession",
-        "summary": "Validate or interactively establish an authenticated browser session",
-        "description": "When force is false (default), runs auth.validate first and returns immediately if authenticated. When authentication is required or force is true, opens a visible login tab in the attached Chrome instance, waits until the auth-wall predicate clears on an allowed origin, and verifies session identity via auth.validate.",
+        "tags": ["Sessions"],
+        "operationId": "createUserSession",
+        "summary": "Validate and register an ephemeral user session",
+        "description": "Validates caller-supplied li_at and jsessionid cookies (with optional bcookie, bscookie, proxy, and user_agent) against upstream using the auth.validate pack operation, then stores the session in memory with the requested TTL (default 86400 seconds / 24 hours). Returns an opaque session_id for auth: user (or user-overridden auth: pool) operations alongside the parsed account summary.",
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/LoginRequest"
+                "$ref": "#/components/schemas/CreateSessionRequest"
               },
-              "examples": {
-                "checkOrLogin": {
-                  "summary": "Check session and open login tab only if needed",
-                  "value": {
-                    "force": false
-                  }
-                },
-                "forceLogin": {
-                  "summary": "Always open a visible login tab",
-                  "value": {
-                    "force": true
-                  }
-                }
+              "example": {
+                "li_at": "AQED...",
+                "jsessionid": "ajax:1234567890123456789",
+                "proxy": "socks5://127.0.0.1:1080",
+                "ttl_seconds": 3600
               }
             }
           }
         },
         "responses": {
-          "200": {
-            "description": "Authenticated session verified",
+          "201": {
+            "description": "User credentials validated and stored in memory",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ExecuteResult"
+                  "$ref": "#/components/schemas/CreateSessionResponse"
                 }
               }
             }
@@ -242,7 +248,7 @@
             "$ref": "#/components/responses/InvalidParams"
           },
           "401": {
-            "$ref": "#/components/responses/Unauthorized"
+            "$ref": "#/components/responses/SessionUnauthorizedOrAuthRequired"
           },
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
@@ -251,19 +257,60 @@
             "$ref": "#/components/responses/PayloadTooLarge"
           },
           "429": {
-            "$ref": "#/components/responses/Busy"
+            "$ref": "#/components/responses/RateLimited"
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
           },
           "502": {
-            "$ref": "#/components/responses/ContractViolation"
-          },
-          "503": {
-            "$ref": "#/components/responses/AuthOrDebuggerUnavailable"
+            "$ref": "#/components/responses/ContractOrUpstreamError"
           },
           "504": {
             "$ref": "#/components/responses/Timeout"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}": {
+      "delete": {
+        "tags": ["Sessions"],
+        "operationId": "deleteUserSession",
+        "summary": "Revoke an ephemeral in-memory user session",
+        "description": "Removes a previously registered in-memory user session by ID so subsequent requests referencing it fail with session_not_found.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Opaque user session identifier returned by POST /v1/sessions.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "User session revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteSessionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/TargetNotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           }
         }
       }
@@ -273,7 +320,7 @@
         "tags": ["Execution"],
         "operationId": "fetchMedia",
         "summary": "Fetch an allowlisted remote media asset",
-        "description": "Validates the target HTTPS media URL against allowed CDN host rules (licdn.com and *.licdn.com, including every redirect hop, max 10 MiB, 20s timeout) and streams the media bytes back with a sanitized Content-Type (image/*, video/*, application/pdf, or application/octet-stream).",
+        "description": "Validates the target HTTPS media URL against strict SSRF/allowlist rules (licdn.com and *.licdn.com only, no userinfo, no raw IP literals, validated across every redirect hop up to 10 redirects, 20s timeout, 10 MiB max payload) and streams the media bytes back with a sanitized Content-Type (image/*, video/*, application/pdf, or application/octet-stream).",
         "requestBody": {
           "required": true,
           "content": {
@@ -302,26 +349,17 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
-          "404": {
-            "$ref": "#/components/responses/TargetNotFound"
-          },
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
-          "429": {
-            "$ref": "#/components/responses/Busy"
-          },
           "500": {
             "$ref": "#/components/responses/InternalError"
           },
           "502": {
             "$ref": "#/components/responses/MediaUpstreamFailed"
-          },
-          "503": {
-            "$ref": "#/components/responses/AuthOrDebuggerUnavailable"
           },
           "504": {
             "$ref": "#/components/responses/Timeout"
@@ -336,7 +374,7 @@
         "type": "apiKey",
         "in": "header",
         "name": "X-Workey-Timestamp",
-        "description": "Unix timestamp in seconds (integer string) representing request creation time. Requests outside the +/- 60 second replay window are rejected with 401 unauthorized."
+        "description": "Unix timestamp in seconds (base-10 integer string) representing request creation time. Requests outside the +/- 60 second replay window are rejected with 401 unauthorized."
       },
       "WorkeySignature": {
         "type": "apiKey",
@@ -352,9 +390,12 @@
         "required": [
           "ok",
           "state",
-          "chrome_connected",
-          "slots_busy",
-          "slots_max",
+          "sessions_total",
+          "sessions_healthy",
+          "sessions_cooldown",
+          "sessions_unhealthy",
+          "active_leases",
+          "user_sessions",
           "scripts_digest",
           "operations_count"
         ],
@@ -366,39 +407,54 @@
           "state": {
             "type": "string",
             "enum": ["healthy", "degraded"],
-            "description": "\"healthy\" when chrome_connected is true; otherwise \"degraded\"."
+            "description": "Overall worker readiness state."
           },
-          "chrome_connected": {
-            "type": "boolean",
-            "description": "Whether the shared Chrome DevTools Protocol WebSocket connection is currently alive."
-          },
-          "slots_busy": {
+          "sessions_total": {
             "type": "integer",
             "minimum": 0,
-            "description": "Number of browser execution slots currently in use."
+            "description": "Total number of pooled sessions loaded from sessions.jsonl."
           },
-          "slots_max": {
+          "sessions_healthy": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 8,
-            "description": "Configured maximum concurrent browser execution slots (default 2, capped at 8)."
+            "minimum": 0,
+            "description": "Number of pooled sessions currently eligible for lease acquisition."
+          },
+          "sessions_cooldown": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of pooled sessions temporarily cooling down after rate limits or transient errors."
+          },
+          "sessions_unhealthy": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of pooled sessions marked unhealthy due to authentication failures."
+          },
+          "active_leases": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Total number of currently checked-out pooled session leases."
+          },
+          "user_sessions": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of active, non-expired ephemeral user sessions registered in memory."
           },
           "scripts_digest": {
             "type": "string",
             "pattern": "^sha256:[0-9a-f]{64}$",
-            "description": "Deterministic SHA-256 digest covering all active JavaScript extractors in sorted ID order."
+            "description": "Deterministic SHA-256 digest covering the active pack manifest and all compiled JavaScript files."
           },
           "operations_count": {
             "type": "integer",
             "minimum": 0,
-            "description": "Total number of registered declarative operations."
+            "description": "Total number of operations declared by the loaded provider pack."
           }
         }
       },
-      "ParamSpec": {
+      "ParamDef": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "type", "required", "description"],
+        "required": ["name", "type"],
         "properties": {
           "name": {
             "type": "string",
@@ -407,7 +463,7 @@
           "type": {
             "type": "string",
             "enum": ["string", "integer", "boolean", "string[]"],
-            "description": "Declarative parameter value type."
+            "description": "Declared parameter value type."
           },
           "required": {
             "type": "boolean",
@@ -415,31 +471,32 @@
           },
           "description": {
             "type": "string",
-            "description": "Human-readable description and constraints for the parameter."
+            "description": "Human-readable description and bounds for the parameter."
           }
         }
       },
       "OperationInfo": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "script_id", "rendered", "description"],
+        "required": ["name", "auth", "script", "script_digest", "description"],
         "properties": {
           "name": {
             "type": "string",
-            "description": "Unique dotted operation name (for example, \"profile.get\" or \"jobs.list\")."
+            "description": "Unique dotted operation name (for example, \"profile.get\" or \"jobs.search\")."
           },
-          "script_id": {
+          "auth": {
             "type": "string",
-            "description": "Identifier of the JavaScript extractor file (<script_id>.js) executed for this operation."
+            "enum": ["none", "pool", "user"],
+            "description": "Credential routing mode required by this operation."
+          },
+          "script": {
+            "type": "string",
+            "description": "Relative JavaScript filename within the pack defining buildRequest and parseResponse."
           },
           "script_digest": {
             "type": "string",
             "pattern": "^sha256:[0-9a-f]{64}$",
-            "description": "SHA-256 digest of the currently active extractor script."
-          },
-          "rendered": {
-            "type": "boolean",
-            "description": "Whether execution enables focus and viewport emulation for lazy/virtualized views (90s timeout vs 30s)."
+            "description": "SHA-256 digest of the active pack script file."
           },
           "description": {
             "type": "string",
@@ -448,21 +505,29 @@
           "params": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ParamSpec"
+              "$ref": "#/components/schemas/ParamDef"
             },
-            "description": "Parameter specifications accepted by this operation."
+            "description": "Parameter definitions declared by the operation."
           }
         }
       },
       "OperationsResponse": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["scripts_digest", "operations"],
+        "required": ["pack", "pack_version", "scripts_digest", "operations"],
         "properties": {
+          "pack": {
+            "type": "string",
+            "description": "Active provider pack name (for example, \"linkedin\")."
+          },
+          "pack_version": {
+            "type": "string",
+            "description": "Version string declared in the provider pack manifest."
+          },
           "scripts_digest": {
             "type": "string",
             "pattern": "^sha256:[0-9a-f]{64}$",
-            "description": "Combined SHA-256 digest across all active extractor scripts."
+            "description": "Combined SHA-256 digest across the pack manifest and all pack scripts."
           },
           "operations": {
             "type": "array",
@@ -480,53 +545,112 @@
           "operation": {
             "type": "string",
             "minLength": 1,
-            "description": "Registered operation name to execute."
+            "description": "Operation name registered in the active provider pack."
           },
           "params": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Operation-specific parameter map validated before browser execution."
+            "description": "Operation-specific parameter map passed to buildRequest(params, ctx)."
+          },
+          "session_id": {
+            "type": "string",
+            "description": "Ephemeral user session ID returned by POST /v1/sessions. Required for auth=\"user\" operations and optional override for auth=\"pool\" operations."
           }
         }
       },
       "ExecuteResult": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["operation", "script_id", "duration_ms", "data"],
+        "required": ["operation", "script", "script_digest", "duration_ms", "data"],
         "properties": {
           "operation": {
             "type": "string",
             "description": "Executed operation name."
           },
-          "script_id": {
+          "script": {
             "type": "string",
-            "description": "Extractor script ID used during execution."
+            "description": "Pack script filename executed for this operation."
           },
           "script_digest": {
             "type": "string",
             "pattern": "^sha256:[0-9a-f]{64}$",
-            "description": "SHA-256 digest of the extractor script that produced data."
+            "description": "SHA-256 digest of the pack script that handled the operation."
           },
           "duration_ms": {
             "type": "integer",
             "format": "int64",
             "minimum": 0,
-            "description": "Browser read/evaluation duration in milliseconds."
+            "description": "Upstream HTTP/2 round-trip and JS parsing duration in milliseconds."
           },
           "data": {
             "type": ["object", "array"],
-            "description": "Contract-validated JSON object or array returned by the JavaScript extractor."
+            "description": "JSON-serializable value returned by parseResponse(res, params, ctx)."
           }
         }
       },
-      "LoginRequest": {
+      "CreateSessionRequest": {
         "type": "object",
         "additionalProperties": false,
+        "required": ["li_at", "jsessionid"],
         "properties": {
-          "force": {
+          "li_at": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Upstream li_at session cookie value."
+          },
+          "jsessionid": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Upstream JSESSIONID cookie / CSRF token value (with or without surrounding quotes)."
+          },
+          "bcookie": {
+            "type": "string",
+            "description": "Optional browser device cookie (bcookie) appended to the upstream Cookie header."
+          },
+          "bscookie": {
+            "type": "string",
+            "description": "Optional secure browser device cookie (bscookie) appended to the upstream Cookie header."
+          },
+          "proxy": {
+            "type": "string",
+            "format": "uri",
+            "description": "Optional HTTP, HTTPS, or SOCKS5 proxy URL bound to this session."
+          },
+          "user_agent": {
+            "type": "string",
+            "description": "Optional custom User-Agent header associated with this session."
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 86400,
+            "description": "Optional in-memory session lifetime in seconds (defaults to 86400 / 24h when omitted or non-positive)."
+          }
+        }
+      },
+      "CreateSessionResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["session_id", "account"],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "Opaque in-memory user session identifier (prefixed with usr_)."
+          },
+          "account": {
+            "type": ["object", "array"],
+            "description": "Authenticated account summary returned by auth.validate during registration."
+          }
+        }
+      },
+      "DeleteSessionResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["deleted"],
+        "properties": {
+          "deleted": {
             "type": "boolean",
-            "default": false,
-            "description": "When true, bypasses the initial auth.validate check and opens a visible login tab immediately."
+            "description": "Whether an active in-memory user session was found and removed."
           }
         }
       },
@@ -538,7 +662,7 @@
           "url": {
             "type": "string",
             "format": "uri",
-            "description": "HTTPS URL of an allowlisted media resource to fetch."
+            "description": "HTTPS URL of an allowlisted licdn.com media resource to fetch."
           }
         }
       },
@@ -551,11 +675,13 @@
           "invalid_media_url",
           "unknown_operation",
           "not_found",
-          "busy",
-          "contract_violation",
+          "session_not_found",
           "auth_required",
-          "debugger_unavailable",
+          "rate_limited",
+          "no_available_session",
+          "contract_violation",
           "timeout",
+          "upstream_error",
           "internal_error"
         ],
         "description": "Primary wire-protocol error codes."
@@ -639,6 +765,65 @@
           }
         }
       },
+      "ExecuteUnauthorized": {
+        "description": "Request HMAC failed (unauthorized), session_id is missing/expired (session_not_found), or upstream rejected credentials (auth_required).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "examples": {
+              "unauthorized": {
+                "value": {
+                  "error": {
+                    "code": "unauthorized",
+                    "message": "invalid or missing HMAC signature",
+                    "retryable": false
+                  }
+                }
+              },
+              "sessionNotFound": {
+                "value": {
+                  "error": {
+                    "code": "session_not_found",
+                    "message": "session not found or expired",
+                    "retryable": false
+                  }
+                }
+              },
+              "authRequired": {
+                "value": {
+                  "error": {
+                    "code": "auth_required",
+                    "message": "upstream returned status 401",
+                    "retryable": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "SessionUnauthorizedOrAuthRequired": {
+        "description": "Request HMAC failed (unauthorized) or supplied cookies failed upstream auth.validate (auth_required).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "SessionUnauthorizedOrNotFound": {
+        "description": "Request HMAC failed (unauthorized) or user session does not exist / expired (session_not_found).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
       "OperationOrTargetNotFound": {
         "description": "Operation is unregistered (unknown_operation) or the target entity was not found (not_found).",
         "content": {
@@ -660,7 +845,7 @@
                 "value": {
                   "error": {
                     "code": "not_found",
-                    "message": "profile.get target not found",
+                    "message": "profile.get: upstream returned HTTP 404",
                     "retryable": false
                   }
                 }
@@ -670,7 +855,7 @@
         }
       },
       "TargetNotFound": {
-        "description": "Target resource does not exist (code: not_found).",
+        "description": "Target resource or route does not exist (code: not_found).",
         "content": {
           "application/json": {
             "schema": {
@@ -706,8 +891,8 @@
           }
         }
       },
-      "Busy": {
-        "description": "All concurrent browser slots are occupied (code: busy).",
+      "RateLimited": {
+        "description": "Upstream returned HTTP 429 or 999, or pack parseResponse signaled rate_limited (code: rate_limited).",
         "content": {
           "application/json": {
             "schema": {
@@ -715,26 +900,16 @@
             },
             "example": {
               "error": {
-                "code": "busy",
-                "message": "browser slots are busy",
+                "code": "rate_limited",
+                "message": "upstream returned status 429",
                 "retryable": true
               }
             }
           }
         }
       },
-      "InternalError": {
-        "description": "Unexpected worker failure (code: internal_error).",
-        "content": {
-          "application/json": {
-            "schema": {
-              "$ref": "#/components/schemas/ErrorResponse"
-            }
-          }
-        }
-      },
-      "ContractViolation": {
-        "description": "JavaScript extractor returned empty, null, malformed JSON, or non-conforming data (code: contract_violation).",
+      "NoAvailableSession": {
+        "description": "No healthy pooled session is currently available in the pool (code: no_available_session).",
         "content": {
           "application/json": {
             "schema": {
@@ -742,46 +917,36 @@
             },
             "example": {
               "error": {
-                "code": "contract_violation",
-                "message": "empty or null browser payload",
-                "retryable": false
+                "code": "no_available_session",
+                "message": "no available session in pool",
+                "retryable": true
               }
             }
           }
         }
       },
-      "MediaUpstreamFailed": {
-        "description": "Upstream media server returned a non-2xx response or failed during relay.",
-        "content": {
-          "application/json": {
-            "schema": {
-              "$ref": "#/components/schemas/ErrorResponse"
-            }
-          }
-        }
-      },
-      "AuthOrDebuggerUnavailable": {
-        "description": "Session requires authentication (auth_required, retryable=false) or Chrome CDP debugger is unreachable (debugger_unavailable, retryable=true).",
+      "ContractOrUpstreamError": {
+        "description": "Pack script violated the output contract (contract_violation, retryable=false) or upstream transport/HTTP exchange failed (upstream_error, retryable=true).",
         "content": {
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorResponse"
             },
             "examples": {
-              "authRequired": {
+              "contractViolation": {
                 "value": {
                   "error": {
-                    "code": "auth_required",
-                    "message": "browser session requires authentication",
+                    "code": "contract_violation",
+                    "message": "operation \"profile.get\" parseResponse returned undefined",
                     "retryable": false
                   }
                 }
               },
-              "debuggerUnavailable": {
+              "upstreamError": {
                 "value": {
                   "error": {
-                    "code": "debugger_unavailable",
-                    "message": "browser debugger is unavailable",
+                    "code": "upstream_error",
+                    "message": "transport: execute request: connection reset by peer",
                     "retryable": true
                   }
                 }
@@ -790,8 +955,28 @@
           }
         }
       },
+      "MediaUpstreamFailed": {
+        "description": "Upstream media server returned a non-2xx response or failed during relay (code: media_fetch_failed).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "Unexpected worker failure or panic recovery (code: internal_error).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
       "Timeout": {
-        "description": "Browser navigation, evaluation, or request context timed out (code: timeout).",
+        "description": "Upstream HTTP/2 request, JS evaluation, or request context timed out (code: timeout).",
         "content": {
           "application/json": {
             "schema": {
@@ -800,7 +985,7 @@
             "example": {
               "error": {
                 "code": "timeout",
-                "message": "operation timed out",
+                "message": "upstream request timed out",
                 "retryable": true
               }
             }

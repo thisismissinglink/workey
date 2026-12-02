@@ -7,9 +7,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,44 +19,56 @@ import (
 	"testing"
 	"time"
 
-	"github.com/clysnelzum/workey/internal/browser"
+	"github.com/clysnelzum/workey/docs"
 	"github.com/clysnelzum/workey/internal/contract"
-	"github.com/clysnelzum/workey/internal/scripts"
-	"github.com/gorilla/websocket"
+	"github.com/clysnelzum/workey/internal/pool"
+	"github.com/clysnelzum/workey/internal/runtime"
+	"github.com/clysnelzum/workey/internal/transport"
+	"github.com/clysnelzum/workey/packs"
 )
 
 const testSecret = "0123456789abcdef0123456789abcdef" // 32 chars
 
 type stubExecutor struct {
-	executeFn func(ctx context.Context, req contract.ExecuteRequest) (contract.ExecuteResult, error)
-	loginFn   func(ctx context.Context, force bool) (contract.ExecuteResult, error)
-	ops       []contract.OperationInfo
+	executeFn         func(ctx context.Context, req contract.ExecuteRequest) (contract.ExecuteResult, error)
+	registerSessionFn func(ctx context.Context, sess pool.Session, ttl time.Duration) (string, json.RawMessage, error)
+	deleteSessionFn   func(id string) bool
+	ops               []contract.OperationInfo
+	health            pool.Health
+	scriptsDigest     string
 }
 
 func (s *stubExecutor) Execute(ctx context.Context, req contract.ExecuteRequest) (contract.ExecuteResult, error) {
 	if s.executeFn != nil {
 		return s.executeFn(ctx, req)
 	}
-	return contract.ExecuteResult{}, nil
+	return contract.ExecuteResult{Data: json.RawMessage(`{}`)}, nil
 }
 
-func (s *stubExecutor) Login(ctx context.Context, force bool) (contract.ExecuteResult, error) {
-	if s.loginFn != nil {
-		return s.loginFn(ctx, force)
+func (s *stubExecutor) RegisterSession(ctx context.Context, sess pool.Session, ttl time.Duration) (string, json.RawMessage, error) {
+	if s.registerSessionFn != nil {
+		return s.registerSessionFn(ctx, sess, ttl)
 	}
-	return contract.ExecuteResult{}, nil
+	return "usr_stub", json.RawMessage(`{"valid":true}`), nil
+}
+
+func (s *stubExecutor) DeleteSession(id string) bool {
+	if s.deleteSessionFn != nil {
+		return s.deleteSessionFn(id)
+	}
+	return false
 }
 
 func (s *stubExecutor) Operations() []contract.OperationInfo {
 	return s.ops
 }
 
-type stubHealth struct {
-	status browser.HealthStatus
+func (s *stubExecutor) Health() pool.Health {
+	return s.health
 }
 
-func (h *stubHealth) Health() browser.HealthStatus {
-	return h.status
+func (s *stubExecutor) ScriptsDigest() string {
+	return s.scriptsDigest
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -63,24 +77,53 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
+type rewriteHostClient struct {
+	targetBase *url.URL
+	inner      transport.Client
+}
+
+func (c *rewriteHostClient) Do(ctx context.Context, req transport.Request) (transport.Response, error) {
+	parsed, err := url.Parse(req.URL)
+	if err != nil {
+		return transport.Response{}, err
+	}
+	parsed.Scheme = c.targetBase.Scheme
+	parsed.Host = c.targetBase.Host
+	req.URL = parsed.String()
+	return c.inner.Do(ctx, req)
+}
+
 func newTestServer(t *testing.T, opts ...func(*Config)) http.Handler {
 	t.Helper()
 	fixedNow := time.Unix(1700000000, 0)
 	cfg := Config{
 		Secret: testSecret,
 		Executor: &stubExecutor{
+			scriptsDigest: "sha256:abc123",
+			health: pool.Health{
+				Total:        2,
+				Healthy:      2,
+				Cooldown:     0,
+				Unhealthy:    0,
+				ActiveLeases: 1,
+				UserSessions: 0,
+			},
 			ops: []contract.OperationInfo{
-				{Name: "auth.validate", ScriptID: "auth_session", Description: "Validate session"},
+				{
+					Name:         "auth.validate",
+					Auth:         runtime.AuthUser,
+					Script:       "auth.js",
+					ScriptDigest: "sha256:def456",
+					Description:  "Validate session",
+				},
 			},
 		},
-		Health: &stubHealth{
-			status: browser.HealthStatus{Connected: true, SlotsBusy: 1, SlotsMax: 2},
-		},
-		ScriptsDigest: "sha256:abc123",
-		OpenAPISpec:   []byte(`{"openapi":"3.1.0","info":{"title":"Workey API"}}`),
-		PublicHealth:  false,
-		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Now:           func() time.Time { return fixedNow },
+		PackName:     "linkedin",
+		PackVersion:  "2.0.0",
+		OpenAPISpec:  []byte(`{"openapi":"3.1.0","info":{"title":"workey API"}}`),
+		PublicHealth: false,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:          func() time.Time { return fixedNow },
 	}
 	for _, fn := range opts {
 		fn(&cfg)
@@ -257,10 +300,23 @@ func TestHMACAuth(t *testing.T) {
 func TestReadEndpointsAndHeaders(t *testing.T) {
 	fixedNow := time.Unix(1700000000, 0)
 
-	t.Run("health healthy and degraded", func(t *testing.T) {
-		hp := &stubHealth{status: browser.HealthStatus{Connected: true, SlotsBusy: 1, SlotsMax: 4}}
+	t.Run("health healthy empty pool and degraded", func(t *testing.T) {
+		exec := &stubExecutor{
+			scriptsDigest: "sha256:abc123",
+			ops: []contract.OperationInfo{
+				{Name: "jobs.search", Auth: runtime.AuthNone, Script: "jobs_guest.js", ScriptDigest: "sha256:111"},
+			},
+			health: pool.Health{
+				Total:        3,
+				Healthy:      1,
+				Cooldown:     1,
+				Unhealthy:    1,
+				ActiveLeases: 2,
+				UserSessions: 4,
+			},
+		}
 		h := newTestServer(t, func(cfg *Config) {
-			cfg.Health = hp
+			cfg.Executor = exec
 			cfg.PublicHealth = true
 		})
 
@@ -277,28 +333,47 @@ func TestReadEndpointsAndHeaders(t *testing.T) {
 		}
 
 		var body struct {
-			OK              bool   `json:"ok"`
-			State           string `json:"state"`
-			ChromeConnected bool   `json:"chrome_connected"`
-			SlotsBusy       int    `json:"slots_busy"`
-			SlotsMax        int    `json:"slots_max"`
-			ScriptsDigest   string `json:"scripts_digest"`
-			OperationsCount int    `json:"operations_count"`
+			OK                bool   `json:"ok"`
+			State             string `json:"state"`
+			SessionsTotal     int    `json:"sessions_total"`
+			SessionsHealthy   int    `json:"sessions_healthy"`
+			SessionsCooldown  int    `json:"sessions_cooldown"`
+			SessionsUnhealthy int    `json:"sessions_unhealthy"`
+			ActiveLeases      int    `json:"active_leases"`
+			UserSessions      int    `json:"user_sessions"`
+			ScriptsDigest     string `json:"scripts_digest"`
+			OperationsCount   int    `json:"operations_count"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Fatal(err)
 		}
-		if !body.OK || body.State != "healthy" || !body.ChromeConnected || body.SlotsBusy != 1 || body.SlotsMax != 4 || body.ScriptsDigest != "sha256:abc123" || body.OperationsCount != 1 {
+		if !body.OK || body.State != "healthy" ||
+			body.SessionsTotal != 3 || body.SessionsHealthy != 1 ||
+			body.SessionsCooldown != 1 || body.SessionsUnhealthy != 1 ||
+			body.ActiveLeases != 2 || body.UserSessions != 4 ||
+			body.ScriptsDigest != "sha256:abc123" || body.OperationsCount != 1 {
 			t.Fatalf("unexpected health body: %+v", body)
 		}
 
-		hp.status = browser.HealthStatus{Connected: false, SlotsBusy: 0, SlotsMax: 4}
+		// Empty pool (Total == 0) is healthy (guest/user mode).
+		exec.health = pool.Health{Total: 0, Healthy: 0, UserSessions: 1}
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Fatal(err)
 		}
-		if !body.OK || body.State != "degraded" || body.ChromeConnected {
+		if !body.OK || body.State != "healthy" || body.UserSessions != 1 {
+			t.Fatalf("unexpected empty-pool health body: %+v", body)
+		}
+
+		// Non-empty pool with 0 healthy sessions is degraded.
+		exec.health = pool.Health{Total: 2, Healthy: 0, Cooldown: 1, Unhealthy: 1}
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if !body.OK || body.State != "degraded" || body.SessionsCooldown != 1 || body.SessionsUnhealthy != 1 {
 			t.Fatalf("unexpected degraded health body: %+v", body)
 		}
 	})
@@ -310,13 +385,16 @@ func TestReadEndpointsAndHeaders(t *testing.T) {
 			t.Fatalf("status = %d, want 200", rec.Code)
 		}
 		var body struct {
+			Pack          string                   `json:"pack"`
+			PackVersion   string                   `json:"pack_version"`
 			ScriptsDigest string                   `json:"scripts_digest"`
 			Operations    []contract.OperationInfo `json:"operations"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Fatal(err)
 		}
-		if body.ScriptsDigest != "sha256:abc123" || len(body.Operations) != 1 || body.Operations[0].Name != "auth.validate" {
+		if body.Pack != "linkedin" || body.PackVersion != "2.0.0" || body.ScriptsDigest != "sha256:abc123" ||
+			len(body.Operations) != 1 || body.Operations[0].Name != "auth.validate" {
 			t.Fatalf("unexpected operations response: %+v", body)
 		}
 	})
@@ -352,13 +430,15 @@ func TestReadEndpointsAndHeaders(t *testing.T) {
 			t.Fatalf("code = %q, want method_not_allowed", env.Error.Code)
 		}
 
-		rec404 := doSignedRequest(t, h, http.MethodGet, "/v1/does-not-exist", nil, fixedNow)
-		if rec404.Code != http.StatusNotFound {
-			t.Fatalf("status = %d, want 404", rec404.Code)
-		}
-		env404 := decodeErrorResponse(t, rec404)
-		if env404.Error.Code != "not_found" {
-			t.Fatalf("code = %q, want not_found", env404.Error.Code)
+		for _, missingPath := range []string{"/v1/does-not-exist", "/v1/login", "/v1/sessions/", "/v1/sessions/a/b"} {
+			rec404 := doSignedRequest(t, h, http.MethodGet, missingPath, nil, fixedNow)
+			if rec404.Code != http.StatusNotFound {
+				t.Fatalf("path=%s status = %d, want 404", missingPath, rec404.Code)
+			}
+			env404 := decodeErrorResponse(t, rec404)
+			if env404.Error.Code != contract.CodeNotFound {
+				t.Fatalf("path=%s code = %q, want not_found", missingPath, env404.Error.Code)
+			}
 		}
 	})
 
@@ -381,7 +461,7 @@ func TestReadEndpointsAndHeaders(t *testing.T) {
 	})
 }
 
-func TestExecuteAndLoginEndpoints(t *testing.T) {
+func TestExecuteEndpoint(t *testing.T) {
 	fixedNow := time.Unix(1700000000, 0)
 
 	t.Run("execute success", func(t *testing.T) {
@@ -392,7 +472,7 @@ func TestExecuteAndLoginEndpoints(t *testing.T) {
 					gotReq = req
 					return contract.ExecuteResult{
 						Operation:    req.Operation,
-						ScriptID:     "profile",
+						Script:       "profile.js",
 						ScriptDigest: "sha256:111",
 						DurationMS:   42,
 						Data:         json.RawMessage(`{"name":"Ada"}`),
@@ -401,28 +481,30 @@ func TestExecuteAndLoginEndpoints(t *testing.T) {
 			}
 		})
 
-		body := []byte(`{"operation":"profile.get","params":{"handle":"ada"}}`)
+		body := []byte(`{"operation":"profile.get","params":{"slug":"ada"},"session_id":"usr_123"}`)
 		rec := doSignedRequest(t, h, http.MethodPost, "/v1/execute", body, fixedNow)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
 		}
-		if gotReq.Operation != "profile.get" || gotReq.Params["handle"] != "ada" {
+		if gotReq.Operation != "profile.get" || gotReq.Params["slug"] != "ada" || gotReq.SessionID != "usr_123" {
 			t.Fatalf("unexpected decoded request: %+v", gotReq)
 		}
 		var res contract.ExecuteResult
 		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
 			t.Fatal(err)
 		}
-		if res.Operation != "profile.get" || string(res.Data) != `{"name":"Ada"}` {
+		if res.Operation != "profile.get" || res.Script != "profile.js" || string(res.Data) != `{"name":"Ada"}` {
 			t.Fatalf("unexpected response: %+v", res)
 		}
 	})
 
-	t.Run("execute rejects unknown fields and trailing data", func(t *testing.T) {
+	t.Run("execute rejects unknown fields missing operation and trailing data", func(t *testing.T) {
 		h := newTestServer(t)
 		for _, raw := range [][]byte{
 			[]byte(`{"operation":"auth.validate","extra":true}`),
 			[]byte(`{"operation":"auth.validate"}{"x":1}`),
+			[]byte(`{"operation":"   "}`),
+			[]byte(`{}`),
 			[]byte(`{`),
 			[]byte(``),
 		} {
@@ -432,7 +514,7 @@ func TestExecuteAndLoginEndpoints(t *testing.T) {
 			}
 			env := decodeErrorResponse(t, rec)
 			if env.Error.Code != contract.CodeInvalidParams {
-				t.Fatalf("code = %q, want invalid_params", env.Error.Code)
+				t.Fatalf("body=%q code = %q, want invalid_params", string(raw), env.Error.Code)
 			}
 		}
 	})
@@ -446,11 +528,14 @@ func TestExecuteAndLoginEndpoints(t *testing.T) {
 			{code: contract.CodeInvalidParams, wantHTTP: http.StatusBadRequest, retryable: false},
 			{code: contract.CodeUnknownOperation, wantHTTP: http.StatusNotFound, retryable: false},
 			{code: contract.CodeNotFound, wantHTTP: http.StatusNotFound, retryable: false},
-			{code: contract.CodeBusy, wantHTTP: http.StatusTooManyRequests, retryable: true},
+			{code: contract.CodeSessionNotFound, wantHTTP: http.StatusUnauthorized, retryable: false},
+			{code: contract.CodeAuthRequired, wantHTTP: http.StatusUnauthorized, retryable: false},
+			{code: contract.CodeRateLimited, wantHTTP: http.StatusTooManyRequests, retryable: true},
+			{code: contract.CodeNoAvailableSession, wantHTTP: http.StatusServiceUnavailable, retryable: true},
 			{code: contract.CodeContractViolation, wantHTTP: http.StatusBadGateway, retryable: false},
-			{code: contract.CodeAuthRequired, wantHTTP: http.StatusServiceUnavailable, retryable: false},
-			{code: contract.CodeDebuggerUnavailable, wantHTTP: http.StatusServiceUnavailable, retryable: true},
 			{code: contract.CodeTimeout, wantHTTP: http.StatusGatewayTimeout, retryable: true},
+			{code: contract.CodeUpstreamError, wantHTTP: http.StatusBadGateway, retryable: true},
+			{code: contract.CodeInternalError, wantHTTP: http.StatusInternalServerError, retryable: false},
 		}
 
 		for _, tc := range cases {
@@ -473,39 +558,156 @@ func TestExecuteAndLoginEndpoints(t *testing.T) {
 			})
 		}
 	})
+}
 
-	t.Run("login normal and force", func(t *testing.T) {
-		var gotForces []bool
+func TestSessionsEndpoints(t *testing.T) {
+	fixedNow := time.Unix(1700000000, 0)
+
+	t.Run("create session success", func(t *testing.T) {
+		var gotSess pool.Session
+		var gotTTL time.Duration
 		h := newTestServer(t, func(cfg *Config) {
 			cfg.Executor = &stubExecutor{
-				loginFn: func(_ context.Context, force bool) (contract.ExecuteResult, error) {
-					gotForces = append(gotForces, force)
-					return contract.ExecuteResult{
-						Operation: "auth.validate",
-						ScriptID:  "auth_session",
-						Data:      json.RawMessage(`{"authenticated":true}`),
-					}, nil
+				registerSessionFn: func(_ context.Context, sess pool.Session, ttl time.Duration) (string, json.RawMessage, error) {
+					gotSess = sess
+					gotTTL = ttl
+					return "usr_abcdef1234", json.RawMessage(`{"valid":true,"member_id":"42"}`), nil
 				},
 			}
 		})
 
-		rec := doSignedRequest(t, h, http.MethodPost, "/v1/login", nil, fixedNow)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("empty body login status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		body := []byte(`{"li_at":"AQED_li","jsessionid":"ajax:999","bcookie":"bc_val","bscookie":"bsc_val","proxy":"socks5://127.0.0.1:1080","user_agent":"CustomUA/1.0","ttl_seconds":3600}`)
+		rec := doSignedRequest(t, h, http.MethodPost, "/v1/sessions", body, fixedNow)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body=%s", rec.Code, rec.Body.String())
+		}
+		if gotSess.LiAt != "AQED_li" || gotSess.JSESSIONID != "ajax:999" ||
+			gotSess.BCookie != "bc_val" || gotSess.BSCookie != "bsc_val" ||
+			gotSess.Proxy != "socks5://127.0.0.1:1080" || gotSess.UserAgent != "CustomUA/1.0" ||
+			gotTTL != time.Hour {
+			t.Fatalf("unexpected decoded session=%+v ttl=%v", gotSess, gotTTL)
 		}
 
-		recForce := doSignedRequest(t, h, http.MethodPost, "/v1/login", []byte(`{"force":true}`), fixedNow)
-		if recForce.Code != http.StatusOK {
-			t.Fatalf("force login status = %d, want 200", recForce.Code)
+		var res struct {
+			SessionID string          `json:"session_id"`
+			Account   json.RawMessage `json:"account"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.SessionID != "usr_abcdef1234" || string(res.Account) != `{"valid":true,"member_id":"42"}` {
+			t.Fatalf("unexpected response: %+v", res)
+		}
+	})
+
+	t.Run("create session defaults non-positive ttl to zero", func(t *testing.T) {
+		var gotTTL time.Duration
+		h := newTestServer(t, func(cfg *Config) {
+			cfg.Executor = &stubExecutor{
+				registerSessionFn: func(_ context.Context, _ pool.Session, ttl time.Duration) (string, json.RawMessage, error) {
+					gotTTL = ttl
+					return "usr_default", nil, nil
+				},
+			}
+		})
+
+		rec := doSignedRequest(t, h, http.MethodPost, "/v1/sessions", []byte(`{"li_at":"li","jsessionid":"js"}`), fixedNow)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body=%s", rec.Code, rec.Body.String())
+		}
+		if gotTTL != 0 {
+			t.Fatalf("ttl = %v, want 0", gotTTL)
+		}
+	})
+
+	t.Run("create session validation errors", func(t *testing.T) {
+		h := newTestServer(t)
+		tooBigTTL, _ := json.Marshal(map[string]any{
+			"li_at":       "li",
+			"jsessionid":  "js",
+			"ttl_seconds": int64(math.MaxInt64/int64(time.Second)) + 1,
+		})
+		for _, raw := range [][]byte{
+			[]byte(`{"li_at":"li","jsessionid":"js","extra":1}`),
+			[]byte(`{"li_at":"li"}`),
+			[]byte(`{"jsessionid":"js"}`),
+			[]byte(`{"li_at":" ","jsessionid":"js"}`),
+			[]byte(`{"li_at":"li","jsessionid":"js"}{}`),
+			[]byte(``),
+			tooBigTTL,
+		} {
+			rec := doSignedRequest(t, h, http.MethodPost, "/v1/sessions", raw, fixedNow)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("body=%q status = %d, want 400", string(raw), rec.Code)
+			}
+			env := decodeErrorResponse(t, rec)
+			if env.Error.Code != contract.CodeInvalidParams {
+				t.Fatalf("body=%q code = %q, want invalid_params", string(raw), env.Error.Code)
+			}
+		}
+	})
+
+	t.Run("create session mapped executor errors", func(t *testing.T) {
+		h := newTestServer(t, func(cfg *Config) {
+			cfg.Executor = &stubExecutor{
+				registerSessionFn: func(context.Context, pool.Session, time.Duration) (string, json.RawMessage, error) {
+					return "", nil, contract.NewError(contract.CodeAuthRequired, "invalid cookies")
+				},
+			}
+		})
+		rec := doSignedRequest(t, h, http.MethodPost, "/v1/sessions", []byte(`{"li_at":"bad","jsessionid":"js"}`), fixedNow)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+		env := decodeErrorResponse(t, rec)
+		if env.Error.Code != contract.CodeAuthRequired {
+			t.Fatalf("code = %q, want auth_required", env.Error.Code)
+		}
+	})
+
+	t.Run("delete session found, not found, and method check", func(t *testing.T) {
+		active := map[string]bool{"usr_123": true}
+		h := newTestServer(t, func(cfg *Config) {
+			cfg.Executor = &stubExecutor{
+				deleteSessionFn: func(id string) bool {
+					if active[id] {
+						delete(active, id)
+						return true
+					}
+					return false
+				},
+			}
+		})
+
+		recMethod := doSignedRequest(t, h, http.MethodGet, "/v1/sessions/usr_123", nil, fixedNow)
+		if recMethod.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("GET /v1/sessions/usr_123 status = %d, want 405", recMethod.Code)
+		}
+		if allow := recMethod.Header().Get("Allow"); allow != http.MethodDelete {
+			t.Fatalf("Allow = %q, want DELETE", allow)
 		}
 
-		if len(gotForces) != 2 || gotForces[0] || !gotForces[1] {
-			t.Fatalf("gotForces = %v, want [false true]", gotForces)
+		recDel := doSignedRequest(t, h, http.MethodDelete, "/v1/sessions/usr_123", nil, fixedNow)
+		if recDel.Code != http.StatusOK {
+			t.Fatalf("DELETE /v1/sessions/usr_123 status = %d, want 200; body=%s", recDel.Code, recDel.Body.String())
+		}
+		var delBody struct {
+			Deleted bool `json:"deleted"`
+		}
+		if err := json.Unmarshal(recDel.Body.Bytes(), &delBody); err != nil {
+			t.Fatal(err)
+		}
+		if !delBody.Deleted {
+			t.Fatalf("deleted = false, want true")
 		}
 
-		recBad := doSignedRequest(t, h, http.MethodPost, "/v1/login", []byte(`{"force":true,"extra":1}`), fixedNow)
-		if recBad.Code != http.StatusBadRequest {
-			t.Fatalf("unknown field login status = %d, want 400", recBad.Code)
+		recMissing := doSignedRequest(t, h, http.MethodDelete, "/v1/sessions/usr_123", nil, fixedNow)
+		if recMissing.Code != http.StatusNotFound {
+			t.Fatalf("second DELETE status = %d, want 404; body=%s", recMissing.Code, recMissing.Body.String())
+		}
+		env := decodeErrorResponse(t, recMissing)
+		if env.Error.Code != contract.CodeSessionNotFound || env.Error.Retryable {
+			t.Fatalf("unexpected error envelope: %+v", env)
 		}
 	})
 }
@@ -691,92 +893,102 @@ func TestMediaEndpointAndFetcher(t *testing.T) {
 	})
 }
 
-func TestSimulatedCDPIntegration(t *testing.T) {
-	cdpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upgrader := websocket.Upgrader{}
-		ws, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			t.Errorf("upgrade failed: %v", err)
-			return
-		}
-		defer ws.Close()
-		_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
-
-		for {
-			var req struct {
-				ID        int            `json:"id"`
-				Method    string         `json:"method"`
-				SessionID string         `json:"sessionId"`
-				Params    map[string]any `json:"params"`
+func TestUnixSocketEndToEndIntegration(t *testing.T) {
+	mockLinkedIn := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jobs-guest/jobs/api/seeMoreJobPostings/search":
+			if r.Header.Get("Cookie") != "" {
+				t.Errorf("guest jobs.search unexpectedly sent Cookie: %q", r.Header.Get("Cookie"))
 			}
-			if err := ws.ReadJSON(&req); err != nil {
+			if got := r.URL.Query().Get("keywords"); got != "golang" {
+				t.Errorf("keywords query = %q, want golang", got)
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<ul>
+  <li>
+    <div class="base-search-card" data-entity-urn="urn:li:jobPosting:1234567890">
+      <a class="base-card__full-link" href="https://www.linkedin.com/jobs/view/1234567890/">
+        <span class="sr-only">Senior Go Engineer</span>
+      </a>
+      <h3 class="base-search-card__title">Senior Go Engineer</h3>
+      <h4 class="base-search-card__subtitle">
+        <a href="https://www.linkedin.com/company/acme-corp/">Acme Corp</a>
+      </h4>
+      <span class="job-search-card__location">Remote</span>
+      <time datetime="2026-11-30">1 day ago</time>
+    </div>
+  </li>
+</ul>`)
+
+		case "/voyager/api/me":
+			cookie := r.Header.Get("Cookie")
+			if !strings.Contains(cookie, "li_at=good-li") || r.Header.Get("csrf-token") != "ajax:123456" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"status":401}`)
 				return
 			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{
+  "data": {
+    "plainId": 987654,
+    "*miniProfile": "urn:li:fs_miniProfile:ACoAAA123"
+  },
+  "included": [
+    {
+      "entityUrn": "urn:li:fs_miniProfile:ACoAAA123",
+      "objectUrn": "urn:li:member:987654",
+      "publicIdentifier": "ada-lovelace",
+      "firstName": "Ada",
+      "lastName": "Lovelace",
+      "occupation": "Staff Engineer"
+    }
+  ]
+}`)
 
-			var result any = struct{}{}
-			switch req.Method {
-			case "Target.createTarget":
-				result = map[string]string{"targetId": "tab-1"}
-			case "Target.attachToTarget":
-				result = map[string]string{"sessionId": "sess-1"}
-			case "Page.navigate":
-				result = map[string]string{}
-			case "Runtime.evaluate":
-				expr, _ := req.Params["expression"].(string)
-				if !strings.Contains(expr, "https://www.linkedin.com") {
-					t.Errorf("expected evaluate expression to reference linkedin origin")
-				}
-				result = map[string]any{
-					"result": map[string]any{
-						"value": map[string]any{
-							"state": "ready",
-							"value": map[string]any{
-								"authenticated": true,
-								"name":          "Ada Lovelace",
-								"handle":        "ada-lovelace",
-							},
-						},
-					},
-				}
-			case "Target.closeTarget":
-				result = struct{}{}
-			}
-
-			if err := ws.WriteJSON(map[string]any{
-				"id":     req.ID,
-				"result": result,
-			}); err != nil {
-				return
-			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	defer cdpSrv.Close()
+	defer mockLinkedIn.Close()
 
-	scriptReg, err := scripts.NewRegistry(nil)
+	targetURL, err := url.Parse(mockLinkedIn.URL)
 	if err != nil {
-		t.Fatalf("scripts.NewRegistry failed: %v", err)
+		t.Fatalf("url.Parse(mockLinkedIn.URL): %v", err)
 	}
-	wsURL := "ws" + strings.TrimPrefix(cdpSrv.URL, "http") + "/devtools/browser/integration-1"
-	drv, err := browser.New(
-		wsURL,
-		browser.WithAuthGuard(scriptReg.AuthGuard()),
-		browser.WithPollInterval(5*time.Millisecond),
-		browser.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	)
-	if err != nil {
-		t.Fatalf("browser.New failed: %v", err)
-	}
-	defer func() { _ = drv.Close() }()
 
-	exec := contract.NewExecutor(drv, scriptReg, nil, "")
+	pack, err := runtime.LoadPack(packs.Embedded, "linkedin")
+	if err != nil {
+		t.Fatalf("runtime.LoadPack failed: %v", err)
+	}
+	engine, err := runtime.NewEngine(pack)
+	if err != nil {
+		t.Fatalf("runtime.NewEngine failed: %v", err)
+	}
+	sessPool := pool.New([]pool.Session{
+		{ID: "pool-1", LiAt: "pool-li", JSESSIONID: "ajax:pool"},
+	})
+
+	exec := contract.NewExecutor(engine, sessPool, func(proxyURL string) (transport.Client, error) {
+		tlsClient, err := transport.NewTLSClient(
+			transport.WithAllowedHosts(targetURL.Hostname()),
+			transport.WithInsecureSkipVerify(true),
+		)
+		if err != nil {
+			return nil, err
+		}
+		return &rewriteHostClient{targetBase: targetURL, inner: tlsClient}, nil
+	})
+
+	manifest := pack.Manifest()
 	handler, err := New(Config{
-		Secret:        testSecret,
-		Executor:      exec,
-		Health:        drv,
-		ScriptsDigest: scriptReg.CombinedDigest(),
-		OpenAPISpec:   []byte(`{"openapi":"3.1.0"}`),
-		PublicHealth:  true,
-		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Secret:       testSecret,
+		Executor:     exec,
+		PackName:     manifest.Name,
+		PackVersion:  manifest.Version,
+		OpenAPISpec:  docs.OpenAPISpec,
+		PublicHealth: true,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatalf("server.New failed: %v", err)
@@ -814,62 +1026,178 @@ func TestSimulatedCDPIntegration(t *testing.T) {
 		},
 	}
 
-	// Execute auth.validate through Unix socket -> HMAC -> Executor -> Browser -> simulated CDP.
-	payload := []byte(`{"operation":"auth.validate"}`)
-	req, err := http.NewRequest(http.MethodPost, "http://unix/v1/execute", bytes.NewReader(payload))
-	if err != nil {
-		t.Fatal(err)
-	}
-	SignRequest(req, testSecret, payload, time.Now())
-	resp, err := unixClient.Do(req)
-	if err != nil {
-		t.Fatalf("POST /v1/execute failed: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, string(raw))
-	}
-
-	var execRes contract.ExecuteResult
-	if err := json.NewDecoder(resp.Body).Decode(&execRes); err != nil {
-		t.Fatal(err)
-	}
-	if execRes.Operation != "auth.validate" || execRes.ScriptID != "auth_session" || execRes.ScriptDigest == "" {
-		t.Fatalf("unexpected ExecuteResult: %+v", execRes)
+	doUnixSigned := func(method, path string, body []byte) *http.Response {
+		t.Helper()
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, "http://unix"+path, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		SignRequest(req, testSecret, body, time.Now())
+		resp, err := unixClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		return resp
 	}
 
-	var authData struct {
-		Authenticated bool   `json:"authenticated"`
-		Name          string `json:"name"`
-	}
-	if err := json.Unmarshal(execRes.Data, &authData); err != nil {
-		t.Fatal(err)
-	}
-	if !authData.Authenticated || authData.Name != "Ada Lovelace" {
-		t.Fatalf("unexpected authData: %+v", authData)
-	}
-
-	// Health check should now report chrome_connected=true.
+	// 1. Public GET /v1/health.
 	healthResp, err := unixClient.Get("http://unix/v1/health")
 	if err != nil {
 		t.Fatalf("GET /v1/health failed: %v", err)
 	}
-	defer healthResp.Body.Close()
-	if healthResp.StatusCode != http.StatusOK {
-		t.Fatalf("health status = %d, want 200", healthResp.StatusCode)
-	}
 	var healthBody struct {
 		OK              bool   `json:"ok"`
 		State           string `json:"state"`
-		ChromeConnected bool   `json:"chrome_connected"`
+		SessionsTotal   int    `json:"sessions_total"`
+		SessionsHealthy int    `json:"sessions_healthy"`
+		UserSessions    int    `json:"user_sessions"`
 		ScriptsDigest   string `json:"scripts_digest"`
 		OperationsCount int    `json:"operations_count"`
 	}
 	if err := json.NewDecoder(healthResp.Body).Decode(&healthBody); err != nil {
 		t.Fatal(err)
 	}
-	if !healthBody.OK || healthBody.State != "healthy" || !healthBody.ChromeConnected || healthBody.ScriptsDigest == "" || healthBody.OperationsCount == 0 {
-		t.Fatalf("unexpected health body: %+v", healthBody)
+	_ = healthResp.Body.Close()
+	if healthResp.StatusCode != http.StatusOK || !healthBody.OK || healthBody.State != "healthy" ||
+		healthBody.SessionsTotal != 1 || healthBody.SessionsHealthy != 1 ||
+		healthBody.ScriptsDigest != exec.ScriptsDigest() || healthBody.OperationsCount != len(exec.Operations()) {
+		t.Fatalf("unexpected health response (%d): %+v", healthResp.StatusCode, healthBody)
+	}
+
+	// 2. Signed GET /v1/operations.
+	opsResp := doUnixSigned(http.MethodGet, "/v1/operations", nil)
+	var opsBody struct {
+		Pack          string                   `json:"pack"`
+		PackVersion   string                   `json:"pack_version"`
+		ScriptsDigest string                   `json:"scripts_digest"`
+		Operations    []contract.OperationInfo `json:"operations"`
+	}
+	if err := json.NewDecoder(opsResp.Body).Decode(&opsBody); err != nil {
+		t.Fatal(err)
+	}
+	_ = opsResp.Body.Close()
+	if opsResp.StatusCode != http.StatusOK || opsBody.Pack != "linkedin" || opsBody.PackVersion != "2.0.0" || len(opsBody.Operations) == 0 {
+		t.Fatalf("unexpected operations response (%d): %+v", opsResp.StatusCode, opsBody)
+	}
+
+	// 3. Guest execution: jobs.search over Unix socket -> Goja runtime -> TLSClient -> mock LinkedIn HTML.
+	execResp := doUnixSigned(http.MethodPost, "/v1/execute", []byte(`{"operation":"jobs.search","params":{"q":"golang"}}`))
+	if execResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(execResp.Body)
+		_ = execResp.Body.Close()
+		t.Fatalf("jobs.search status = %d, want 200; body=%s", execResp.StatusCode, string(raw))
+	}
+	var execRes contract.ExecuteResult
+	if err := json.NewDecoder(execResp.Body).Decode(&execRes); err != nil {
+		t.Fatal(err)
+	}
+	_ = execResp.Body.Close()
+	if execRes.Operation != "jobs.search" || execRes.Script != "jobs_guest.js" || execRes.ScriptDigest == "" {
+		t.Fatalf("unexpected ExecuteResult: %+v", execRes)
+	}
+	var jobsData struct {
+		Items []struct {
+			ID       string `json:"id"`
+			Title    string `json:"title"`
+			Company  string `json:"company"`
+			Location string `json:"location"`
+		} `json:"items"`
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(execRes.Data, &jobsData); err != nil {
+		t.Fatal(err)
+	}
+	if jobsData.Count != 1 || len(jobsData.Items) != 1 ||
+		jobsData.Items[0].ID != "1234567890" ||
+		jobsData.Items[0].Title != "Senior Go Engineer" ||
+		jobsData.Items[0].Company != "Acme Corp" ||
+		jobsData.Items[0].Location != "Remote" {
+		t.Fatalf("unexpected jobs.search parsed data: %+v", jobsData)
+	}
+
+	// 4. POST /v1/sessions rejects invalid credentials via /voyager/api/me.
+	badSessResp := doUnixSigned(http.MethodPost, "/v1/sessions", []byte(`{"li_at":"bad-li","jsessionid":"ajax:123456"}`))
+	var badSessErr errorEnvelope
+	_ = json.NewDecoder(badSessResp.Body).Decode(&badSessErr)
+	_ = badSessResp.Body.Close()
+	if badSessResp.StatusCode != http.StatusUnauthorized || badSessErr.Error.Code != contract.CodeAuthRequired {
+		t.Fatalf("invalid session status=%d err=%+v, want 401 auth_required", badSessResp.StatusCode, badSessErr)
+	}
+
+	// 5. POST /v1/sessions registers valid session via /voyager/api/me (201 Created).
+	createSessResp := doUnixSigned(http.MethodPost, "/v1/sessions", []byte(`{"li_at":"good-li","jsessionid":"\"ajax:123456\"","ttl_seconds":3600}`))
+	if createSessResp.StatusCode != http.StatusCreated {
+		raw, _ := io.ReadAll(createSessResp.Body)
+		_ = createSessResp.Body.Close()
+		t.Fatalf("POST /v1/sessions status = %d, want 201; body=%s", createSessResp.StatusCode, string(raw))
+	}
+	var created struct {
+		SessionID string `json:"session_id"`
+		Account   struct {
+			Valid            bool   `json:"valid"`
+			Authenticated    bool   `json:"authenticated"`
+			MemberID         string `json:"member_id"`
+			PublicIdentifier string `json:"public_identifier"`
+			FullName         string `json:"full_name"`
+		} `json:"account"`
+	}
+	if err := json.NewDecoder(createSessResp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = createSessResp.Body.Close()
+	if !strings.HasPrefix(created.SessionID, "usr_") || !created.Account.Valid || !created.Account.Authenticated ||
+		created.Account.MemberID != "987654" || created.Account.PublicIdentifier != "ada-lovelace" ||
+		created.Account.FullName != "Ada Lovelace" {
+		t.Fatalf("unexpected CreateSessionResponse: %+v", created)
+	}
+
+	// 6. Execute user operation auth.me using the registered session_id.
+	mePayload, _ := json.Marshal(contract.ExecuteRequest{
+		Operation: "auth.me",
+		SessionID: created.SessionID,
+	})
+	meResp := doUnixSigned(http.MethodPost, "/v1/execute", mePayload)
+	if meResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(meResp.Body)
+		_ = meResp.Body.Close()
+		t.Fatalf("auth.me status = %d, want 200; body=%s", meResp.StatusCode, string(raw))
+	}
+	var meExecRes contract.ExecuteResult
+	if err := json.NewDecoder(meResp.Body).Decode(&meExecRes); err != nil {
+		t.Fatal(err)
+	}
+	_ = meResp.Body.Close()
+	var meAccount struct {
+		Authenticated    bool   `json:"authenticated"`
+		MemberID         string `json:"member_id"`
+		PublicIdentifier string `json:"public_identifier"`
+		FullName         string `json:"full_name"`
+	}
+	if err := json.Unmarshal(meExecRes.Data, &meAccount); err != nil {
+		t.Fatal(err)
+	}
+	if !meAccount.Authenticated || meAccount.MemberID != "987654" || meAccount.PublicIdentifier != "ada-lovelace" || meAccount.FullName != "Ada Lovelace" {
+		t.Fatalf("unexpected auth.me data: %+v", meAccount)
+	}
+
+	// 7. DELETE /v1/sessions/{id} revokes the session, and subsequent auth.me fails with 401 session_not_found.
+	delResp := doUnixSigned(http.MethodDelete, "/v1/sessions/"+created.SessionID, nil)
+	if delResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(delResp.Body)
+		_ = delResp.Body.Close()
+		t.Fatalf("DELETE /v1/sessions status = %d, want 200; body=%s", delResp.StatusCode, string(raw))
+	}
+	_ = delResp.Body.Close()
+
+	afterDelResp := doUnixSigned(http.MethodPost, "/v1/execute", mePayload)
+	var afterDelErr errorEnvelope
+	_ = json.NewDecoder(afterDelResp.Body).Decode(&afterDelErr)
+	_ = afterDelResp.Body.Close()
+	if afterDelResp.StatusCode != http.StatusUnauthorized || afterDelErr.Error.Code != contract.CodeSessionNotFound {
+		t.Fatalf("auth.me after delete status=%d err=%+v, want 401 session_not_found", afterDelResp.StatusCode, afterDelErr)
 	}
 }
