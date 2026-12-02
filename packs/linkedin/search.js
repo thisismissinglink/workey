@@ -1,29 +1,34 @@
 (function () {
   "use strict";
 
+  var SEARCH_QUERY_ID = "voyagerSearchDashClusters.52fec77d08aa4598c8a056ca6bce6c11";
+
   var SEARCH_TARGETS = [
-    { op: "search.people", category: "people", path: "people", supportsPeopleFilters: true },
-    { op: "search.companies", category: "companies", path: "companies", supportsPeopleFilters: false },
-    { op: "search.posts", category: "posts", path: "content", supportsPeopleFilters: false },
-    { op: "search.schools", category: "schools", path: "schools", supportsPeopleFilters: false },
-    { op: "search.groups", category: "groups", path: "groups", supportsPeopleFilters: false },
-    { op: "search.events", category: "events", path: "events", supportsPeopleFilters: false },
-    { op: "search.all", category: "all", path: "all", supportsPeopleFilters: false }
+    { op: "search.people", category: "people", resultType: "PEOPLE", supportsPeopleFilters: true },
+    { op: "search.companies", category: "companies", resultType: "COMPANIES", supportsPeopleFilters: false },
+    { op: "search.posts", category: "posts", resultType: "CONTENT", supportsPeopleFilters: false },
+    { op: "search.schools", category: "schools", resultType: "SCHOOLS", supportsPeopleFilters: false },
+    { op: "search.groups", category: "groups", resultType: "GROUPS", supportsPeopleFilters: false },
+    { op: "search.events", category: "events", resultType: "EVENTS", supportsPeopleFilters: false },
+    { op: "search.all", category: "all", resultType: "ALL", supportsPeopleFilters: false }
   ];
 
-  var SSR_HTML_HEADERS = {
-    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-  };
+  function encodeRestliValue(str) {
+    return encodeURIComponent(str.replace(/([():,\\])/g, "\\$1"));
+  }
 
   function normalizeEntityResult(raw, byUrn) {
     var item = lib.resolveRef(raw, byUrn);
     if (!item || typeof item !== "object") {
       return null;
     }
-    if (item.item && item.item.entityResult) {
-      item = lib.resolveRef(item.item.entityResult, byUrn);
-    } else if (item.item && item.item["*entityResult"]) {
-      item = lib.resolveRef(item.item["*entityResult"], byUrn);
+    if (item.item) {
+      var inner = item.item;
+      if (inner.entityResult) {
+        item = lib.resolveRef(inner.entityResult, byUrn);
+      } else if (inner["*entityResult"]) {
+        item = lib.resolveRef(inner["*entityResult"], byUrn);
+      }
     } else if (item["*entityResult"]) {
       item = lib.resolveRef(item["*entityResult"], byUrn);
     }
@@ -55,118 +60,61 @@
     };
   }
 
-  function extractJSONSearchItems(payload, byUrn) {
-    var elements = lib.extractElements(payload, byUrn);
+  function extractSearchItems(payload, byUrn) {
+    var clusters = [];
+    var gqlRoot = payload && payload.data && payload.data.data &&
+      (payload.data.data.searchDashClustersByAll || payload.data.data.searchDashClustersByByAll);
+    if (gqlRoot && Array.isArray(gqlRoot.elements)) {
+      clusters = gqlRoot.elements;
+    } else if (gqlRoot && Array.isArray(gqlRoot["*elements"])) {
+      for (var r = 0; r < gqlRoot["*elements"].length; r++) {
+        clusters.push(lib.resolveRef(gqlRoot["*elements"][r], byUrn));
+      }
+    } else {
+      clusters = lib.extractElements(payload, byUrn);
+    }
+
     var out = [];
-    for (var i = 0; i < elements.length; i++) {
-      var el = elements[i];
+    var seen = {};
+    function pushNormalized(n) {
+      if (!n) {
+        return;
+      }
+      var key = n.urn || n.url || n.title;
+      if (seen[key]) {
+        return;
+      }
+      seen[key] = true;
+      out.push(n);
+    }
+
+    for (var i = 0; i < clusters.length; i++) {
+      var el = lib.resolveRef(clusters[i], byUrn);
       if (!el || typeof el !== "object") {
         continue;
       }
       if (Array.isArray(el.items)) {
         for (var j = 0; j < el.items.length; j++) {
-          var normalized = normalizeEntityResult(el.items[j], byUrn);
-          if (normalized) {
-            out.push(normalized);
-          }
+          pushNormalized(normalizeEntityResult(el.items[j], byUrn));
         }
       } else {
-        var direct = normalizeEntityResult(el, byUrn);
-        if (direct) {
-          out.push(direct);
+        pushNormalized(normalizeEntityResult(el, byUrn));
+      }
+    }
+
+    // Fallback: collect EntityResultViewModel entities directly from normalized included graph.
+    if (out.length === 0 && Array.isArray(payload.included)) {
+      for (var k = 0; k < payload.included.length; k++) {
+        var inc = payload.included[k];
+        if (inc && typeof inc === "object" &&
+            (inc.$type === "com.linkedin.voyager.dash.search.EntityResultViewModel" ||
+             (inc.title && inc.navigationUrl))) {
+          pushNormalized(normalizeEntityResult(inc, byUrn));
         }
       }
     }
+
     return out;
-  }
-
-  function extractParagraphs(html) {
-    var out = [];
-    var re = /<p\b[^>]*>([\s\S]*?)<\/p>/gi;
-    var m;
-    while ((m = re.exec(html)) !== null) {
-      var text = lib.cleanText(lib.stripTags(m[1]));
-      if (text) {
-        out.push(text);
-      }
-    }
-    return out;
-  }
-
-  function primaryEntityLink(html) {
-    var re = /<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-    var m;
-    while ((m = re.exec(html)) !== null) {
-      var href = lib.decodeHTML(m[1]).split("?")[0];
-      if (/\/(in|company|school|groups|events|feed\/update|posts|jobs\/view)\//i.test(href)) {
-        return { url: href, text: lib.cleanText(lib.stripTags(m[2])) };
-      }
-    }
-    return null;
-  }
-
-  function idFromURL(url) {
-    var m = /\/(in|company|school|groups|events|jobs\/view)\/([^\/?#]+)/i.exec(url || "");
-    return m ? m[2] : "";
-  }
-
-  function parseSSRSearchHTML(html, count) {
-    var marker = 'role="listitem"';
-    var parts = String(html || "").split(marker);
-    var items = [];
-    var seen = {};
-    for (var i = 1; i < parts.length && items.length < count; i++) {
-      var chunk = parts[i].slice(0, 8000);
-      var link = primaryEntityLink(chunk);
-      if (!link || !link.url) {
-        continue;
-      }
-      if (seen[link.url]) {
-        continue;
-      }
-      var paragraphs = extractParagraphs(chunk);
-      var title = link.text;
-      if (!title && paragraphs.length > 0) {
-        title = paragraphs[0].replace(/\s*[•·]\s*\d+[ºªa-z]*\+?$/i, "").trim();
-      }
-      if (!title) {
-        var figMatch = /aria-label="([^"]+)"/i.exec(chunk);
-        if (figMatch) {
-          title = lib.cleanText(lib.decodeHTML(figMatch[1]));
-        }
-      }
-      if (!title) {
-        continue;
-      }
-      var subtitle = "";
-      var secondarySubtitle = "";
-      var summary = "";
-      for (var p = 0; p < paragraphs.length; p++) {
-        var line = paragraphs[p];
-        if (line === title || line.indexOf(title + " •") === 0 || line.indexOf(title + " ·") === 0) {
-          continue;
-        }
-        if (!subtitle) {
-          subtitle = line;
-        } else if (!secondarySubtitle) {
-          secondarySubtitle = line;
-        } else if (!summary) {
-          summary = line;
-        }
-      }
-      seen[link.url] = true;
-      items.push({
-        urn: "",
-        id: idFromURL(link.url),
-        title: title,
-        subtitle: subtitle,
-        secondary_subtitle: secondarySubtitle,
-        summary: summary,
-        url: link.url,
-        image_url: ""
-      });
-    }
-    return items;
   }
 
   function registerSearchOp(spec) {
@@ -174,32 +122,38 @@
       buildRequest: function (params, ctx) {
         var q = lib.reqString(params, "q", 240);
         var start = lib.optInt(params, "start", 0, 0, 1000);
-        var count = lib.optInt(params, "count", 10, 1, 50);
-        var page = Math.floor(start / count) + 1;
+        lib.optInt(params, "count", 10, 1, 50);
 
-        var query = {
-          keywords: q,
-          origin: "GLOBAL_SEARCH_HEADER"
-        };
-        if (page > 1) {
-          query.page = String(page);
+        var queryParts = [];
+        if (spec.resultType !== "ALL") {
+          queryParts.push("(key:resultType,value:List(" + spec.resultType + "))");
         }
         if (spec.supportsPeopleFilters) {
           var companyId = lib.optNumericID(params, "current_company_id");
           var geoId = lib.optNumericID(params, "geo_id");
           if (companyId !== null) {
-            query.currentCompany = '["' + companyId + '"]';
+            queryParts.push("(key:currentCompany,value:List(" + companyId + "))");
           }
           if (geoId !== null) {
-            query.geoUrn = '["' + geoId + '"]';
+            queryParts.push("(key:geoUrn,value:List(" + geoId + "))");
           }
         }
 
+        var innerQuery = "(keywords:" + encodeRestliValue(q) + ",flagshipSearchIntent:SEARCH_SRP";
+        if (queryParts.length > 0) {
+          innerQuery += ",queryParameters:List(" + queryParts.join(",") + ")";
+        }
+        innerQuery += ",includeFiltersInResponse:false)";
+
+        var variables = "(start:" + start + ",origin:GLOBAL_SEARCH_HEADER,query:" + innerQuery + ")";
+
         return {
           method: "GET",
-          url: ctx.baseUrl + "/search/results/" + spec.path + "/",
-          query: query,
-          headers: lib.cloneHeaders(SSR_HTML_HEADERS)
+          url: ctx.baseUrl +
+            "/voyager/api/graphql?variables=" + variables +
+            "&queryId=" + SEARCH_QUERY_ID,
+          query: {},
+          headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
         };
       },
 
@@ -208,31 +162,21 @@
         var q = lib.reqString(params, "q", 240);
         var start = lib.optInt(params, "start", 0, 0, 1000);
         var count = lib.optInt(params, "count", 10, 1, 50);
-        var body = typeof res.body === "string" ? res.body.trim() : "";
-
-        if (body.length > 0 && body.charAt(0) === "{") {
-          var payload = lib.parseJSON(body);
-          var byUrn = lib.indexIncluded(payload);
-          var jsonItems = extractJSONSearchItems(payload, byUrn);
-          var paging = lib.pagingInfo(payload, start, count);
-          return {
-            query: q,
-            category: spec.category,
-            items: jsonItems,
-            start: paging.start,
-            count: jsonItems.length,
-            total: paging.total
-          };
+        var payload = lib.parseJSON(res.body);
+        var byUrn = lib.indexIncluded(payload);
+        var items = extractSearchItems(payload, byUrn);
+        if (items.length > count) {
+          items = items.slice(0, count);
         }
+        var paging = lib.pagingInfo(payload, start, count);
 
-        var items = parseSSRSearchHTML(body, count);
         return {
           query: q,
           category: spec.category,
           items: items,
-          start: start,
+          start: paging.start,
           count: items.length,
-          total: null
+          total: paging.total
         };
       }
     });

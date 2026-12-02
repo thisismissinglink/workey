@@ -439,42 +439,39 @@ test("feed.list, post.get, and post.comments parse Voyager fixtures", () => {
   assert.equal(comments.items[0].likes_count, 4);
 });
 
-test("all 7 search.* operations build SSR URLs and parse both SSR HTML and Voyager JSON", () => {
+test("all 7 search.* operations build Voyager GraphQL queries and parse clustered results", () => {
   const peopleReq = engine.buildRequest("search.people", { q: "golang engineer", current_company_id: "42", geo_id: "103644278", start: 20, count: 20 });
-  assert.equal(peopleReq.url, "https://www.linkedin.com/search/results/people/");
-  assert.equal(peopleReq.query.keywords, "golang engineer");
-  assert.equal(peopleReq.query.page, "2");
-  assert.equal(peopleReq.query.currentCompany, '["42"]');
-  assert.equal(peopleReq.query.geoUrn, '["103644278"]');
-
-  const ssrHtml = `<div role="listitem"><a href="https://www.linkedin.com/in/jane-doe/?miniProfileUrn=x">Jane Doe</a><p>Senior Go Engineer</p><p>Argentina</p></div>`;
-  const ssrParsed = engine.parseResponse("search.people", { status: 200, body: ssrHtml }, { q: "golang engineer" });
-  assert.equal(ssrParsed.items.length, 1);
-  assert.equal(ssrParsed.items[0].id, "jane-doe");
-  assert.equal(ssrParsed.items[0].title, "Jane Doe");
-  assert.equal(ssrParsed.items[0].subtitle, "Senior Go Engineer");
-  assert.equal(ssrParsed.items[0].secondary_subtitle, "Argentina");
+  assert.deepEqual(peopleReq.query, {});
+  assert.match(peopleReq.url, /\/voyager\/api\/graphql\?variables=\(start:20,origin:GLOBAL_SEARCH_HEADER,query:\(keywords:golang%20engineer,flagshipSearchIntent:SEARCH_SRP,/);
+  assert.match(peopleReq.url, /resultType,value:List\(PEOPLE\)/);
+  assert.match(peopleReq.url, /currentCompany,value:List\(42\)/);
+  assert.match(peopleReq.url, /geoUrn,value:List\(103644278\)/);
+  assert.match(peopleReq.url, /queryId=voyagerSearchDashClusters\./);
 
   const searchCategories = [
-    ["search.people", "people", "people"],
-    ["search.companies", "companies", "companies"],
-    ["search.posts", "posts", "content"],
-    ["search.schools", "schools", "schools"],
-    ["search.groups", "groups", "groups"],
-    ["search.events", "events", "events"],
-    ["search.all", "all", "all"]
+    ["search.people", "people", "PEOPLE"],
+    ["search.companies", "companies", "COMPANIES"],
+    ["search.posts", "posts", "CONTENT"],
+    ["search.schools", "schools", "SCHOOLS"],
+    ["search.groups", "groups", "GROUPS"],
+    ["search.events", "events", "EVENTS"],
+    ["search.all", "all", null]
   ];
 
-  for (const [op, category, pathSeg] of searchCategories) {
+  for (const [op, category, resultType] of searchCategories) {
     const req = engine.buildRequest(op, { q: "systems" });
-    assert.equal(req.url, `https://www.linkedin.com/search/results/${pathSeg}/`, op);
-    assert.equal(req.query.keywords, "systems", op);
+    assert.deepEqual(req.query, {}, op);
+    if (resultType) {
+      assert.ok(req.url.includes(`resultType,value:List(${resultType})`), op);
+    } else {
+      assert.ok(!req.url.includes("resultType"), op);
+    }
 
     const resBody = JSON.stringify({
-      data: { "*elements": ["urn:li:cluster:1"], paging: { start: 0, count: 10, total: 1 } },
+      data: { data: { searchDashClustersByAll: { elements: [{ items: [{ item: { "*entityResult": "urn:li:er:1" } }] }] } } },
       included: [
-        { entityUrn: "urn:li:cluster:1", items: [{ "*entityResult": "urn:li:er:1" }] },
         {
+          $type: "com.linkedin.voyager.dash.search.EntityResultViewModel",
           entityUrn: "urn:li:er:1",
           trackingUrn: "urn:li:person:101",
           title: { text: "Result for " + category },
@@ -490,27 +487,20 @@ test("all 7 search.* operations build SSR URLs and parse both SSR HTML and Voyag
   }
 });
 
-test("jobs.tracker and social.* user operations build and parse properly", () => {
-  const trackerReq = engine.buildRequest("jobs.tracker", { stage: "interview", count: 10, start: 0 });
-  assert.equal(trackerReq.url, "https://www.linkedin.com/jobs-tracker/");
-  assert.deepEqual(trackerReq.query, { stage: "interview" });
-  const trackerSSR = engine.parseResponse("jobs.tracker", {
-    status: 200,
-    body: `<a href="https://www.linkedin.com/jobs/view/4487697922/"><p>Infrastructure Engineer</p><p>Jobgether · Remote</p><p>Applied 2w ago</p></a>`
-  }, { stage: "applied" });
-  assert.equal(trackerSSR.stage, "applied");
-  assert.equal(trackerSSR.items.length, 1);
-  assert.equal(trackerSSR.items[0].id, "4487697922");
-  assert.equal(trackerSSR.items[0].company, "Jobgether");
-  assert.equal(trackerSSR.items[0].location, "Remote");
+test("jobs.tracker and social.* user operations build and parse Voyager JSON properly", () => {
+  const trackerReq = engine.buildRequest("jobs.tracker", { stage: "applied", count: 10, start: 0 });
+  assert.match(trackerReq.url, /\/voyager\/api\/voyagerJobsDashJobCards\?decorationId=com\.linkedin\.voyager\.dash\.deco\.jobs\.search\.JobSearchCardsCollection-220/);
+  assert.match(trackerReq.url, /appliedJobs:List\(true\)/);
+  assert.deepEqual(trackerReq.query, {});
 
   const tracker = engine.parseResponse("jobs.tracker", {
     status: 200,
     body: JSON.stringify({
-      elements: [{ entityUrn: "urn:li:fsd_jobPostingCard:99", jobPostingTitle: "Staff Eng", primaryDescription: { text: "Acme" } }]
+      elements: [{ jobCardUnion: { "*jobPostingCard": "urn:li:fsd_jobPostingCard:99" } }],
+      included: [{ entityUrn: "urn:li:fsd_jobPostingCard:99", jobPostingTitle: "Staff Eng", primaryDescription: { text: "Acme" } }]
     })
-  }, { stage: "interview" });
-  assert.equal(tracker.stage, "interview");
+  }, { stage: "applied" });
+  assert.equal(tracker.stage, "applied");
   assert.equal(tracker.items[0].id, "99");
 
   const notifReq = engine.buildRequest("notifications.list", { count: 10 });
@@ -526,23 +516,21 @@ test("jobs.tracker and social.* user operations build and parse properly", () =>
   assert.equal(notif.items[0].read, true);
 
   const connsReq = engine.buildRequest("network.connections", { count: 15, start: 5 });
-  assert.equal(connsReq.url, "https://www.linkedin.com/mynetwork/invite-connect/connections/");
-  assert.deepEqual(connsReq.query, {});
-  const connsSSR = engine.parseResponse("network.connections", {
-    status: 200,
-    body: `<div componentkey="ConnectionCard_0"><a href="https://www.linkedin.com/in/ignacio-timo/"><p>Ignacio Timo</p><p>C++ &amp; Linux</p></a><p>Connected Nov 2026</p><a href="https://www.linkedin.com/messaging/compose/?profileUrn=urn%3Ali%3Afsd_profile%3AACoAA123">Msg</a></div>`
+  assert.equal(connsReq.url, "https://www.linkedin.com/voyager/api/relationships/dash/connections");
+  assert.deepEqual(connsReq.query, {
+    decorationId: "com.linkedin.voyager.dash.deco.web.mynetwork.ConnectionListWithProfile-16",
+    q: "search",
+    sortType: "RECENTLY_ADDED",
+    count: "15",
+    start: "5"
   });
-  assert.equal(connsSSR.items.length, 1);
-  assert.equal(connsSSR.items[0].public_identifier, "ignacio-timo");
-  assert.equal(connsSSR.items[0].full_name, "Ignacio Timo");
-  assert.equal(connsSSR.items[0].member_id, "ACoAA123");
 
   const conns = engine.parseResponse("network.connections", {
     status: 200,
     body: JSON.stringify({
       data: { "*elements": ["urn:li:conn:1"] },
       included: [
-        { entityUrn: "urn:li:conn:1", createdAt: 1700000000, "*connectedMember": "urn:li:mp:1" },
+        { entityUrn: "urn:li:conn:1", createdAt: 1700000000, "*connectedMemberResolutionResult": "urn:li:mp:1" },
         { entityUrn: "urn:li:mp:1", publicIdentifier: "linus", firstName: "Linus", lastName: "Torvalds" }
       ]
     })
