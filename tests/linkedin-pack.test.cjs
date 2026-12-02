@@ -556,16 +556,42 @@ test("jobs.tracker and social.* user operations build and parse properly", () =>
   const convs = engine.parseResponse("messaging.conversations", {
     status: 200,
     body: JSON.stringify({
-      data: { "*elements": ["urn:li:conv:42"] },
+      data: { data: { messengerConversationsBySyncToken: { "*elements": ["urn:li:msg_conversation:(urn:li:fsd_profile:ME,42)"] } } },
       included: [
-        { entityUrn: "urn:li:conv:42", unreadCount: 2, "*participants": ["urn:li:mp:2"], "*events": ["urn:li:ev:1"] },
-        { entityUrn: "urn:li:mp:2", publicIdentifier: "grace", firstName: "Grace", lastName: "Hopper" },
-        { entityUrn: "urn:li:ev:1", eventContent: { attributedBody: { text: "See you at 3pm" } } }
+        {
+          $type: "com.linkedin.messenger.Conversation",
+          entityUrn: "urn:li:msg_conversation:(urn:li:fsd_profile:ME,42)",
+          unreadCount: 2,
+          read: false,
+          groupChat: false,
+          lastActivityAt: 1700000000,
+          "*conversationParticipants": ["urn:li:msg_messagingParticipant:grace"]
+        },
+        {
+          $type: "com.linkedin.messenger.MessagingParticipant",
+          entityUrn: "urn:li:msg_messagingParticipant:grace",
+          participantType: { member: { firstName: { text: "Grace" }, lastName: { text: "Hopper" }, headline: { text: "Rear Admiral" }, profileUrl: "https://www.linkedin.com/in/grace" } }
+        },
+        {
+          $type: "com.linkedin.messenger.Message",
+          entityUrn: "urn:li:msg_message:old",
+          "*conversation": "urn:li:msg_conversation:(urn:li:fsd_profile:ME,42)",
+          deliveredAt: 1,
+          body: { text: "older" }
+        },
+        {
+          $type: "com.linkedin.messenger.Message",
+          entityUrn: "urn:li:msg_message:new",
+          "*conversation": "urn:li:msg_conversation:(urn:li:fsd_profile:ME,42)",
+          deliveredAt: 2,
+          body: { text: "See you at 3pm" }
+        }
       ]
     })
   });
-  assert.equal(convs.items[0].id, "42");
+  assert.equal(convs.items.length, 1);
   assert.equal(convs.items[0].unread_count, 2);
+  assert.equal(convs.items[0].participants[0].first_name, "Grace");
   assert.equal(convs.items[0].last_message, "See you at 3pm");
 });
 

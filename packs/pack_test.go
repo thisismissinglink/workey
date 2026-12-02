@@ -279,7 +279,7 @@ func TestLinkedInPackAllOperationsInGoja(t *testing.T) {
 		{
 			op:     "messaging.conversations",
 			params: map[string]any{"mailbox_urn": "urn:li:fsd_profile:ACoAAA1"},
-			body:   `{"data":{"*elements":["urn:li:msg_conversation:1"]},"included":[{"entityUrn":"urn:li:msg_conversation:1","unreadCount":1,"*participants":["urn:li:mp:3"],"*events":["urn:li:msg_event:1"]},{"entityUrn":"urn:li:mp:3","publicIdentifier":"grace-hopper","firstName":"Grace","lastName":"Hopper"},{"entityUrn":"urn:li:msg_event:1","eventContent":{"attributedBody":{"text":"Hello!"}}}]}`,
+			body:   `{"data":{"data":{"messengerConversationsBySyncToken":{"*elements":["urn:li:msg_conversation:1"]}}},"included":[{"$type":"com.linkedin.messenger.Conversation","entityUrn":"urn:li:msg_conversation:1","unreadCount":1,"*conversationParticipants":["urn:li:p:3"]},{"$type":"com.linkedin.messenger.MessagingParticipant","entityUrn":"urn:li:p:3","participantType":{"member":{"firstName":{"text":"Grace"},"lastName":{"text":"Hopper"}}}},{"$type":"com.linkedin.messenger.Message","entityUrn":"urn:li:m:1","*conversation":"urn:li:msg_conversation:1","deliveredAt":1,"body":{"text":"Hello!"}}]}`,
 		},
 	}
 

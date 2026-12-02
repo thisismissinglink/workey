@@ -196,60 +196,70 @@
       };
     },
 
-    parseResponse: function (res, params) {
+    parseResponse: function (res) {
       lib.assertStatus(res);
-      var count = lib.optInt(params, "count", 20, 1, 50);
       var payload = lib.parseJSON(res.body);
       var byUrn = lib.indexIncluded(payload);
-      var elements = lib.extractElements(payload, byUrn);
+      var root = payload && payload.data && payload.data.data && payload.data.data.messengerConversationsBySyncToken;
+      var refs = root && Array.isArray(root["*elements"]) ? root["*elements"] : [];
+
+      // Latest message per conversation, taken from the included Message entities.
+      var lastByConv = {};
+      var included = Array.isArray(payload.included) ? payload.included : [];
+      for (var m = 0; m < included.length; m++) {
+        var msg = included[m];
+        if (!msg || msg.$type !== "com.linkedin.messenger.Message" || typeof msg["*conversation"] !== "string") {
+          continue;
+        }
+        var prev = lastByConv[msg["*conversation"]];
+        if (!prev || (msg.deliveredAt || 0) > (prev.deliveredAt || 0)) {
+          lastByConv[msg["*conversation"]] = msg;
+        }
+      }
 
       var items = [];
-      for (var i = 0; i < elements.length; i++) {
-        var conv = elements[i];
+      for (var i = 0; i < refs.length; i++) {
+        var conv = lib.resolveRef(refs[i], byUrn);
         if (!conv || typeof conv !== "object") {
           continue;
         }
-        var rawParticipants = conv["*participants"] || conv.participants || [];
+        var partRefs = Array.isArray(conv["*conversationParticipants"]) ? conv["*conversationParticipants"] : [];
         var participants = [];
-        for (var j = 0; j < rawParticipants.length; j++) {
-          var part = lib.resolveRef(rawParticipants[j], byUrn);
-          var mp = part && (part["*miniProfile"] || part.miniProfile ||
-            (part["com.linkedin.voyager.messaging.MessagingMember"] &&
-              (part["com.linkedin.voyager.messaging.MessagingMember"]["*miniProfile"] ||
-               part["com.linkedin.voyager.messaging.MessagingMember"].miniProfile))) || part;
-          var summary = lib.miniProfileSummary(mp, byUrn);
-          if (summary) {
-            participants.push(summary);
+        for (var j = 0; j < partRefs.length; j++) {
+          var part = lib.resolveRef(partRefs[j], byUrn);
+          var type = part && part.participantType;
+          var member = type && type.member;
+          if (member) {
+            participants.push({
+              kind: "member",
+              first_name: lib.textOf(member.firstName),
+              last_name: lib.textOf(member.lastName),
+              headline: lib.textOf(member.headline),
+              profile_url: typeof member.profileUrl === "string" ? member.profileUrl : "",
+              distance: typeof member.distance === "string" ? member.distance : ""
+            });
+          } else if (type && type.organization) {
+            participants.push({ kind: "organization", name: lib.textOf(type.organization.name) });
           }
         }
 
-        var lastMessageText = "";
-        var evList = conv["*events"] || conv.events || [];
-        if (Array.isArray(evList) && evList.length > 0) {
-          var lastEv = lib.resolveRef(evList[0], byUrn);
-          if (lastEv && lastEv.eventContent) {
-            var msgEv = lastEv.eventContent["com.linkedin.voyager.messaging.event.MessageEvent"] || lastEv.eventContent;
-            lastMessageText = lib.textOf(msgEv.attributedBody) || lib.textOf(msgEv.body);
-          }
-        }
-
-        var urn = conv.entityUrn || conv.urn || "";
+        var last = lastByConv[conv.entityUrn];
+        var urn = conv.entityUrn || "";
         items.push({
           urn: urn,
-          id: lib.urnID(urn),
+          backend_urn: typeof conv.backendUrn === "string" ? conv.backendUrn : "",
+          title: lib.textOf(conv.title),
           participants: participants,
-          last_activity_at: typeof conv.lastActivityAt === "number" ? conv.lastActivityAt : null,
+          group_chat: conv.groupChat === true,
+          read: conv.read === true,
           unread_count: typeof conv.unreadCount === "number" ? conv.unreadCount : 0,
-          last_message: lastMessageText
+          last_activity_at: typeof conv.lastActivityAt === "number" ? conv.lastActivityAt : null,
+          last_message: last ? lib.textOf(last.body) : "",
+          last_message_at: last && typeof last.deliveredAt === "number" ? last.deliveredAt : null
         });
       }
-      var paging = lib.pagingInfo(payload, 0, count);
 
-      return {
-        items: items,
-        count: items.length,
-        total: paging.total
-      };
+      return { items: items, count: items.length };
     }
   });
 })();
