@@ -64,18 +64,15 @@
 
   register("network.connections", {
     buildRequest: function (params, ctx) {
-      var count = lib.optInt(params, "count", 20, 1, 50);
-      var start = lib.optInt(params, "start", 0, 0, 1000);
+      lib.optInt(params, "count", 20, 1, 50);
+      lib.optInt(params, "start", 0, 0, 1000);
       return {
         method: "GET",
-        url: ctx.baseUrl + "/voyager/api/relationships/connections",
-        query: {
-          q: "viewer",
-          sortType: "RECENTLY_ADDED",
-          count: String(count),
-          start: String(start)
-        },
-        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+        url: ctx.baseUrl + "/mynetwork/invite-connect/connections/",
+        query: {},
+        headers: {
+          "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        }
       };
     },
 
@@ -83,32 +80,82 @@
       lib.assertStatus(res);
       var count = lib.optInt(params, "count", 20, 1, 50);
       var start = lib.optInt(params, "start", 0, 0, 1000);
-      var payload = lib.parseJSON(res.body);
-      var byUrn = lib.indexIncluded(payload);
-      var elements = lib.extractElements(payload, byUrn);
+      var body = typeof res.body === "string" ? res.body.trim() : "";
 
+      if (body.length > 0 && body.charAt(0) === "{") {
+        var payload = lib.parseJSON(body);
+        var byUrn = lib.indexIncluded(payload);
+        var elements = lib.extractElements(payload, byUrn);
+
+        var jsonItems = [];
+        for (var i = 0; i < elements.length; i++) {
+          var el = elements[i];
+          if (!el || typeof el !== "object") {
+            continue;
+          }
+          var mp = el["*connectedMember"]
+            ? lib.resolveRef(el["*connectedMember"], byUrn)
+            : (el.connectedMember || el["*miniProfile"] ? lib.resolveRef(el["*miniProfile"], byUrn) : el);
+          var summary = lib.miniProfileSummary(mp, byUrn);
+          if (summary) {
+            summary.connected_at = typeof el.createdAt === "number" ? el.createdAt : null;
+            jsonItems.push(summary);
+          }
+        }
+        var paging = lib.pagingInfo(payload, start, count);
+
+        return {
+          items: jsonItems,
+          start: paging.start,
+          count: jsonItems.length,
+          total: paging.total
+        };
+      }
+
+      var parts = body.split('componentkey="ConnectionCard_');
       var items = [];
-      for (var i = 0; i < elements.length; i++) {
-        var el = elements[i];
-        if (!el || typeof el !== "object") {
+      var seen = {};
+      for (var c = 1; c < parts.length && items.length < count; c++) {
+        var chunk = parts[c].slice(0, 5000);
+        var hrefMatch = /href="(https?:\/\/www\.linkedin\.com\/in\/([^\/?#"]+)\/?[^"]*)"/i.exec(chunk);
+        if (!hrefMatch) {
           continue;
         }
-        var mp = el["*connectedMember"]
-          ? lib.resolveRef(el["*connectedMember"], byUrn)
-          : (el.connectedMember || el["*miniProfile"] ? lib.resolveRef(el["*miniProfile"], byUrn) : el);
-        var summary = lib.miniProfileSummary(mp, byUrn);
-        if (summary) {
-          summary.connected_at = typeof el.createdAt === "number" ? el.createdAt : null;
-          items.push(summary);
+        var slug = hrefMatch[2];
+        if (seen[slug]) {
+          continue;
         }
+        var paragraphs = [];
+        var pRe = /<p\b[^>]*>([\s\S]*?)<\/p>/gi;
+        var pm;
+        while ((pm = pRe.exec(chunk)) !== null) {
+          var text = lib.cleanText(lib.stripTags(pm[1]));
+          if (text) {
+            paragraphs.push(text);
+          }
+        }
+        var fullName = paragraphs.length > 0 ? paragraphs[0] : "";
+        var headline = paragraphs.length > 1 ? paragraphs[1] : "";
+        var connectedLabel = paragraphs.length > 2 ? paragraphs[2] : "";
+        var urnMatch = /profileUrn=(urn%3Ali%3Afsd_profile%3A[^&"]+)/i.exec(chunk);
+        var memberID = urnMatch ? decodeURIComponent(urnMatch[1]).split(":").pop() : "";
+        seen[slug] = true;
+        items.push({
+          member_id: memberID,
+          public_identifier: slug,
+          full_name: fullName,
+          headline: headline,
+          profile_url: "https://www.linkedin.com/in/" + slug + "/",
+          connected_label: connectedLabel,
+          connected_at: null
+        });
       }
-      var paging = lib.pagingInfo(payload, start, count);
 
       return {
         items: items,
-        start: paging.start,
+        start: start,
         count: items.length,
-        total: paging.total
+        total: null
       };
     }
   });

@@ -268,6 +268,7 @@ test("auth.me and auth.validate parse Voyager normalized+json+2.1 /me response",
     valid: true,
     authenticated: true,
     member_id: "987654",
+    fsd_profile_urn: "urn:li:fsd_profile:ada",
     public_identifier: "ada-lovelace",
     full_name: "Ada Lovelace"
   });
@@ -438,33 +439,36 @@ test("feed.list, post.get, and post.comments parse Voyager fixtures", () => {
   assert.equal(comments.items[0].likes_count, 4);
 });
 
-test("all 7 search.* operations build correct queries and parse clustered results", () => {
-  const peopleReq = engine.buildRequest("search.people", { q: "golang engineer", current_company_id: "42", geo_id: "103644278", start: 10, count: 20 });
-  assert.deepEqual(peopleReq.query, {});
-  assert.ok(!peopleReq.url.includes("decorationId"));
-  assert.match(peopleReq.url, /\?q=all&origin=GLOBAL_SEARCH_HEADER&start=10&count=20&query=\(keywords:golang%20engineer,flagshipSearchIntent:SEARCH_SRP,/);
-  assert.match(peopleReq.url, /resultType,value:List\(PEOPLE\)/);
-  assert.match(peopleReq.url, /currentCompany,value:List\(42\)/);
-  assert.match(peopleReq.url, /geoUrn,value:List\(103644278\)/);
+test("all 7 search.* operations build SSR URLs and parse both SSR HTML and Voyager JSON", () => {
+  const peopleReq = engine.buildRequest("search.people", { q: "golang engineer", current_company_id: "42", geo_id: "103644278", start: 20, count: 20 });
+  assert.equal(peopleReq.url, "https://www.linkedin.com/search/results/people/");
+  assert.equal(peopleReq.query.keywords, "golang engineer");
+  assert.equal(peopleReq.query.page, "2");
+  assert.equal(peopleReq.query.currentCompany, '["42"]');
+  assert.equal(peopleReq.query.geoUrn, '["103644278"]');
+
+  const ssrHtml = `<div role="listitem"><a href="https://www.linkedin.com/in/jane-doe/?miniProfileUrn=x">Jane Doe</a><p>Senior Go Engineer</p><p>Argentina</p></div>`;
+  const ssrParsed = engine.parseResponse("search.people", { status: 200, body: ssrHtml }, { q: "golang engineer" });
+  assert.equal(ssrParsed.items.length, 1);
+  assert.equal(ssrParsed.items[0].id, "jane-doe");
+  assert.equal(ssrParsed.items[0].title, "Jane Doe");
+  assert.equal(ssrParsed.items[0].subtitle, "Senior Go Engineer");
+  assert.equal(ssrParsed.items[0].secondary_subtitle, "Argentina");
 
   const searchCategories = [
-    ["search.people", "people", "PEOPLE"],
-    ["search.companies", "companies", "COMPANIES"],
-    ["search.posts", "posts", "CONTENT"],
-    ["search.schools", "schools", "SCHOOLS"],
-    ["search.groups", "groups", "GROUPS"],
-    ["search.events", "events", "EVENTS"],
-    ["search.all", "all", null]
+    ["search.people", "people", "people"],
+    ["search.companies", "companies", "companies"],
+    ["search.posts", "posts", "content"],
+    ["search.schools", "schools", "schools"],
+    ["search.groups", "groups", "groups"],
+    ["search.events", "events", "events"],
+    ["search.all", "all", "all"]
   ];
 
-  for (const [op, category, resultType] of searchCategories) {
+  for (const [op, category, pathSeg] of searchCategories) {
     const req = engine.buildRequest(op, { q: "systems" });
-    assert.deepEqual(req.query, {});
-    if (resultType) {
-      assert.ok(req.url.includes(`resultType,value:List(${resultType})`), op);
-    } else {
-      assert.ok(!req.url.includes("resultType"), op);
-    }
+    assert.equal(req.url, `https://www.linkedin.com/search/results/${pathSeg}/`, op);
+    assert.equal(req.query.keywords, "systems", op);
 
     const resBody = JSON.stringify({
       data: { "*elements": ["urn:li:cluster:1"], paging: { start: 0, count: 10, total: 1 } },
@@ -488,8 +492,18 @@ test("all 7 search.* operations build correct queries and parse clustered result
 
 test("jobs.tracker and social.* user operations build and parse properly", () => {
   const trackerReq = engine.buildRequest("jobs.tracker", { stage: "interview", count: 10, start: 0 });
-  assert.equal(trackerReq.url, "https://www.linkedin.com/voyager/api/voyagerJobsDashJobCards?q=myJobs&jobState=INTERVIEW&count=10&start=0");
-  assert.deepEqual(trackerReq.query, {});
+  assert.equal(trackerReq.url, "https://www.linkedin.com/jobs-tracker/");
+  assert.deepEqual(trackerReq.query, { stage: "interview" });
+  const trackerSSR = engine.parseResponse("jobs.tracker", {
+    status: 200,
+    body: `<a href="https://www.linkedin.com/jobs/view/4487697922/"><p>Infrastructure Engineer</p><p>Jobgether · Remote</p><p>Applied 2w ago</p></a>`
+  }, { stage: "applied" });
+  assert.equal(trackerSSR.stage, "applied");
+  assert.equal(trackerSSR.items.length, 1);
+  assert.equal(trackerSSR.items[0].id, "4487697922");
+  assert.equal(trackerSSR.items[0].company, "Jobgether");
+  assert.equal(trackerSSR.items[0].location, "Remote");
+
   const tracker = engine.parseResponse("jobs.tracker", {
     status: 200,
     body: JSON.stringify({
@@ -512,13 +526,17 @@ test("jobs.tracker and social.* user operations build and parse properly", () =>
   assert.equal(notif.items[0].read, true);
 
   const connsReq = engine.buildRequest("network.connections", { count: 15, start: 5 });
-  assert.equal(connsReq.url, "https://www.linkedin.com/voyager/api/relationships/connections");
-  assert.deepEqual(connsReq.query, {
-    q: "viewer",
-    sortType: "RECENTLY_ADDED",
-    count: "15",
-    start: "5"
+  assert.equal(connsReq.url, "https://www.linkedin.com/mynetwork/invite-connect/connections/");
+  assert.deepEqual(connsReq.query, {});
+  const connsSSR = engine.parseResponse("network.connections", {
+    status: 200,
+    body: `<div componentkey="ConnectionCard_0"><a href="https://www.linkedin.com/in/ignacio-timo/"><p>Ignacio Timo</p><p>C++ &amp; Linux</p></a><p>Connected Nov 2026</p><a href="https://www.linkedin.com/messaging/compose/?profileUrn=urn%3Ali%3Afsd_profile%3AACoAA123">Msg</a></div>`
   });
+  assert.equal(connsSSR.items.length, 1);
+  assert.equal(connsSSR.items[0].public_identifier, "ignacio-timo");
+  assert.equal(connsSSR.items[0].full_name, "Ignacio Timo");
+  assert.equal(connsSSR.items[0].member_id, "ACoAA123");
+
   const conns = engine.parseResponse("network.connections", {
     status: 200,
     body: JSON.stringify({

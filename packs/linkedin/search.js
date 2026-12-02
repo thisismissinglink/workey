@@ -2,18 +2,18 @@
   "use strict";
 
   var SEARCH_TARGETS = [
-    { op: "search.people", category: "people", resultType: "PEOPLE", supportsPeopleFilters: true },
-    { op: "search.companies", category: "companies", resultType: "COMPANIES", supportsPeopleFilters: false },
-    { op: "search.posts", category: "posts", resultType: "CONTENT", supportsPeopleFilters: false },
-    { op: "search.schools", category: "schools", resultType: "SCHOOLS", supportsPeopleFilters: false },
-    { op: "search.groups", category: "groups", resultType: "GROUPS", supportsPeopleFilters: false },
-    { op: "search.events", category: "events", resultType: "EVENTS", supportsPeopleFilters: false },
-    { op: "search.all", category: "all", resultType: "ALL", supportsPeopleFilters: false }
+    { op: "search.people", category: "people", path: "people", supportsPeopleFilters: true },
+    { op: "search.companies", category: "companies", path: "companies", supportsPeopleFilters: false },
+    { op: "search.posts", category: "posts", path: "content", supportsPeopleFilters: false },
+    { op: "search.schools", category: "schools", path: "schools", supportsPeopleFilters: false },
+    { op: "search.groups", category: "groups", path: "groups", supportsPeopleFilters: false },
+    { op: "search.events", category: "events", path: "events", supportsPeopleFilters: false },
+    { op: "search.all", category: "all", path: "all", supportsPeopleFilters: false }
   ];
 
-  function encodeRestliValue(str) {
-    return encodeURIComponent(str.replace(/([():,\\])/g, "\\$1"));
-  }
+  var SSR_HTML_HEADERS = {
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+  };
 
   function normalizeEntityResult(raw, byUrn) {
     var item = lib.resolveRef(raw, byUrn);
@@ -55,7 +55,7 @@
     };
   }
 
-  function extractSearchItems(payload, byUrn) {
+  function extractJSONSearchItems(payload, byUrn) {
     var elements = lib.extractElements(payload, byUrn);
     var out = [];
     for (var i = 0; i < elements.length; i++) {
@@ -80,45 +80,126 @@
     return out;
   }
 
+  function extractParagraphs(html) {
+    var out = [];
+    var re = /<p\b[^>]*>([\s\S]*?)<\/p>/gi;
+    var m;
+    while ((m = re.exec(html)) !== null) {
+      var text = lib.cleanText(lib.stripTags(m[1]));
+      if (text) {
+        out.push(text);
+      }
+    }
+    return out;
+  }
+
+  function primaryEntityLink(html) {
+    var re = /<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+    var m;
+    while ((m = re.exec(html)) !== null) {
+      var href = lib.decodeHTML(m[1]).split("?")[0];
+      if (/\/(in|company|school|groups|events|feed\/update|posts|jobs\/view)\//i.test(href)) {
+        return { url: href, text: lib.cleanText(lib.stripTags(m[2])) };
+      }
+    }
+    return null;
+  }
+
+  function idFromURL(url) {
+    var m = /\/(in|company|school|groups|events|jobs\/view)\/([^\/?#]+)/i.exec(url || "");
+    return m ? m[2] : "";
+  }
+
+  function parseSSRSearchHTML(html, count) {
+    var marker = 'role="listitem"';
+    var parts = String(html || "").split(marker);
+    var items = [];
+    var seen = {};
+    for (var i = 1; i < parts.length && items.length < count; i++) {
+      var chunk = parts[i].slice(0, 8000);
+      var link = primaryEntityLink(chunk);
+      if (!link || !link.url) {
+        continue;
+      }
+      if (seen[link.url]) {
+        continue;
+      }
+      var paragraphs = extractParagraphs(chunk);
+      var title = link.text;
+      if (!title && paragraphs.length > 0) {
+        title = paragraphs[0].replace(/\s*[•·]\s*\d+[ºªa-z]*\+?$/i, "").trim();
+      }
+      if (!title) {
+        var figMatch = /aria-label="([^"]+)"/i.exec(chunk);
+        if (figMatch) {
+          title = lib.cleanText(lib.decodeHTML(figMatch[1]));
+        }
+      }
+      if (!title) {
+        continue;
+      }
+      var subtitle = "";
+      var secondarySubtitle = "";
+      var summary = "";
+      for (var p = 0; p < paragraphs.length; p++) {
+        var line = paragraphs[p];
+        if (line === title || line.indexOf(title + " •") === 0 || line.indexOf(title + " ·") === 0) {
+          continue;
+        }
+        if (!subtitle) {
+          subtitle = line;
+        } else if (!secondarySubtitle) {
+          secondarySubtitle = line;
+        } else if (!summary) {
+          summary = line;
+        }
+      }
+      seen[link.url] = true;
+      items.push({
+        urn: "",
+        id: idFromURL(link.url),
+        title: title,
+        subtitle: subtitle,
+        secondary_subtitle: secondarySubtitle,
+        summary: summary,
+        url: link.url,
+        image_url: ""
+      });
+    }
+    return items;
+  }
+
   function registerSearchOp(spec) {
     register(spec.op, {
       buildRequest: function (params, ctx) {
         var q = lib.reqString(params, "q", 240);
         var start = lib.optInt(params, "start", 0, 0, 1000);
         var count = lib.optInt(params, "count", 10, 1, 50);
+        var page = Math.floor(start / count) + 1;
 
-        var queryParts = [];
-        if (spec.resultType !== "ALL") {
-          queryParts.push("(key:resultType,value:List(" + spec.resultType + "))");
+        var query = {
+          keywords: q,
+          origin: "GLOBAL_SEARCH_HEADER"
+        };
+        if (page > 1) {
+          query.page = String(page);
         }
         if (spec.supportsPeopleFilters) {
           var companyId = lib.optNumericID(params, "current_company_id");
           var geoId = lib.optNumericID(params, "geo_id");
           if (companyId !== null) {
-            queryParts.push("(key:currentCompany,value:List(" + companyId + "))");
+            query.currentCompany = '["' + companyId + '"]';
           }
           if (geoId !== null) {
-            queryParts.push("(key:geoUrn,value:List(" + geoId + "))");
+            query.geoUrn = '["' + geoId + '"]';
           }
         }
-
-        var tupleQuery = "(keywords:" + encodeRestliValue(q) + ",flagshipSearchIntent:SEARCH_SRP";
-        if (queryParts.length > 0) {
-          tupleQuery += ",queryParameters:List(" + queryParts.join(",") + ")";
-        }
-        tupleQuery += ",includeFiltersInResponse:false)";
 
         return {
           method: "GET",
-          url: ctx.baseUrl +
-            "/voyager/api/search/dash/clusters?q=all&origin=GLOBAL_SEARCH_HEADER&start=" +
-            start +
-            "&count=" +
-            count +
-            "&query=" +
-            tupleQuery,
-          query: {},
-          headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+          url: ctx.baseUrl + "/search/results/" + spec.path + "/",
+          query: query,
+          headers: lib.cloneHeaders(SSR_HTML_HEADERS)
         };
       },
 
@@ -127,18 +208,31 @@
         var q = lib.reqString(params, "q", 240);
         var start = lib.optInt(params, "start", 0, 0, 1000);
         var count = lib.optInt(params, "count", 10, 1, 50);
-        var payload = lib.parseJSON(res.body);
-        var byUrn = lib.indexIncluded(payload);
-        var items = extractSearchItems(payload, byUrn);
-        var paging = lib.pagingInfo(payload, start, count);
+        var body = typeof res.body === "string" ? res.body.trim() : "";
 
+        if (body.length > 0 && body.charAt(0) === "{") {
+          var payload = lib.parseJSON(body);
+          var byUrn = lib.indexIncluded(payload);
+          var jsonItems = extractJSONSearchItems(payload, byUrn);
+          var paging = lib.pagingInfo(payload, start, count);
+          return {
+            query: q,
+            category: spec.category,
+            items: jsonItems,
+            start: paging.start,
+            count: jsonItems.length,
+            total: paging.total
+          };
+        }
+
+        var items = parseSSRSearchHTML(body, count);
         return {
           query: q,
           category: spec.category,
           items: items,
-          start: paging.start,
+          start: start,
           count: items.length,
-          total: paging.total
+          total: null
         };
       }
     });

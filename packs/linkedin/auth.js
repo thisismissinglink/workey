@@ -79,6 +79,7 @@
         valid: true,
         authenticated: true,
         member_id: me.member_id,
+        fsd_profile_urn: me.fsd_profile_urn,
         public_identifier: me.public_identifier,
         full_name: me.full_name
       };
