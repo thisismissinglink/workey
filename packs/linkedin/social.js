@@ -265,4 +265,296 @@
       return { items: items, count: items.length };
     }
   });
+
+  register("notifications.badge", {
+    buildRequest: function (params, ctx) {
+      return {
+        method: "GET",
+        url: ctx.baseUrl + "/voyager/api/voyagerNotificationsDashBadgingItemCounts",
+        query: {},
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res) {
+      lib.assertStatus(res);
+      var payload = lib.parseJSON(res.body);
+      var data = payload.data || payload;
+      return {
+        unseen_count: typeof data.unseenCount === "number" ? data.unseenCount : (typeof data.count === "number" ? data.count : 0),
+        data: data
+      };
+    }
+  });
+
+  register("notifications.mark_read", {
+    buildRequest: function (params, ctx) {
+      var urn = lib.reqString(params, "urn", 200);
+      var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+      headers["content-type"] = "application/json";
+      return {
+        method: "POST",
+        url: ctx.baseUrl + "/voyager/api/voyagerIdentityDashNotificationCards/" + encodeURIComponent(urn),
+        query: {},
+        headers: headers,
+        body: JSON.stringify({ patch: { $set: { read: true } } })
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var urn = lib.reqString(params, "urn", 200);
+      return { urn: urn, read: true };
+    }
+  });
+
+  register("network.invite", {
+    buildRequest: function (params, ctx) {
+      var profileUrn = lib.reqString(params, "profile_urn", 200);
+      if (profileUrn.indexOf("urn:li:fsd_profile:") !== 0) {
+        throw new Error("invalid_params: profile_urn must start with urn:li:fsd_profile:");
+      }
+      var message = lib.optString(params, "message", 300);
+      var body = {
+        invitee: { inviteeUnion: { memberProfile: profileUrn } }
+      };
+      if (message) {
+        body.customMessage = message;
+      }
+      var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+      headers["content-type"] = "application/json";
+      return {
+        method: "POST",
+        url: ctx.baseUrl + "/voyager/api/voyagerRelationshipsDashMemberRelationships?action=verifyQuotaAndCreateV2",
+        query: {},
+        headers: headers,
+        body: JSON.stringify(body)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var profileUrn = lib.reqString(params, "profile_urn", 200);
+      return { invited: true, profile_urn: profileUrn };
+    }
+  });
+
+  register("network.invitation_respond", {
+    buildRequest: function (params, ctx) {
+      var id = lib.reqNumericID(params, "id");
+      var action = lib.optEnum(params, "action", { accept: "accept", ignore: "ignore" }, "accept");
+      var sharedSecret = lib.optString(params, "shared_secret", 200);
+      var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+      headers["content-type"] = "application/json";
+      return {
+        method: "POST",
+        url: ctx.baseUrl + "/voyager/api/relationships/invitations/" + id + "?action=" + action,
+        query: {},
+        headers: headers,
+        body: JSON.stringify({
+          invitationId: id,
+          invitationSharedSecret: sharedSecret,
+          isGenericInvitation: false
+        })
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var id = lib.reqNumericID(params, "id");
+      var action = lib.optEnum(params, "action", { accept: "accept", ignore: "ignore" }, "accept");
+      return { id: id, action: action, ok: true };
+    }
+  });
+
+  register("network.connection_remove", {
+    buildRequest: function (params, ctx) {
+      var profileUrn = lib.reqString(params, "profile_urn", 200);
+      var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+      headers["content-type"] = "application/json";
+      return {
+        method: "POST",
+        url: ctx.baseUrl + "/voyager/api/relationships/dash/connections?action=removeFromMyConnections",
+        query: {},
+        headers: headers,
+        body: JSON.stringify({ connectedMember: profileUrn })
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var profileUrn = lib.reqString(params, "profile_urn", 200);
+      return { removed: true, profile_urn: profileUrn };
+    }
+  });
+
+  function registerMemberFollow(opName, following) {
+    register(opName, {
+      buildRequest: function (params, ctx) {
+        var profileUrn = lib.reqString(params, "profile_urn", 200);
+        var followUrn = "urn:li:fs_followingInfo:" + profileUrn;
+        var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+        headers["content-type"] = "application/json";
+        return {
+          method: "POST",
+          url: ctx.baseUrl + "/voyager/api/feed/follows/" + encodeURIComponent(followUrn),
+          query: {},
+          headers: headers,
+          body: JSON.stringify({ patch: { $set: { following: following } } })
+        };
+      },
+
+      parseResponse: function (res, params) {
+        lib.assertStatus(res);
+        var profileUrn = lib.reqString(params, "profile_urn", 200);
+        return { profile_urn: profileUrn, following: following };
+      }
+    });
+  }
+
+  registerMemberFollow("network.follow", true);
+  registerMemberFollow("network.unfollow", false);
+
+  register("messaging.messages", {
+    buildRequest: function (params, ctx) {
+      var convUrn = lib.reqString(params, "conversation_urn", 240);
+      if (convUrn.indexOf("urn:li:msg_conversation:") !== 0) {
+        throw new Error("invalid_params: conversation_urn must start with urn:li:msg_conversation:");
+      }
+      return {
+        method: "GET",
+        url: ctx.baseUrl + "/voyager/api/voyagerMessagingGraphQL/graphql" +
+          "?queryId=messengerMessages.b88ffdf26effae7a346a4df9ee0e764c" +
+          "&variables=(conversationUrn:" + encodeURIComponent(convUrn) + ")",
+        query: {},
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var convUrn = lib.reqString(params, "conversation_urn", 240);
+      var payload = lib.parseJSON(res.body);
+      var included = Array.isArray(payload.included) ? payload.included : [];
+      var items = [];
+      for (var i = 0; i < included.length; i++) {
+        var msg = included[i];
+        if (!msg || msg.$type !== "com.linkedin.messenger.Message") {
+          continue;
+        }
+        items.push({
+          urn: msg.entityUrn || "",
+          body: lib.textOf(msg.body),
+          delivered_at: typeof msg.deliveredAt === "number" ? msg.deliveredAt : null,
+          sender_urn: msg["*actor"] || (msg.actor && msg.actor.entityUrn) || ""
+        });
+      }
+      return {
+        conversation_urn: convUrn,
+        items: items,
+        count: items.length
+      };
+    }
+  });
+
+  register("messaging.mailbox_counts", {
+    buildRequest: function (params, ctx) {
+      var mailboxURN = lib.reqString(params, "mailbox_urn", 200);
+      if (mailboxURN.indexOf("urn:li:fsd_profile:") !== 0) {
+        throw new Error("invalid_params: mailbox_urn must start with urn:li:fsd_profile:");
+      }
+      return {
+        method: "GET",
+        url: ctx.baseUrl + "/voyager/api/voyagerMessagingGraphQL/graphql" +
+          "?queryId=messengerMailboxCounts.fc528a5a81a76dff212a4a3d2d48e84b" +
+          "&variables=(mailboxUrn:" + encodeURIComponent(mailboxURN) + ")",
+        query: {},
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var mailboxURN = lib.reqString(params, "mailbox_urn", 200);
+      var payload = lib.parseJSON(res.body);
+      return {
+        mailbox_urn: mailboxURN,
+        data: payload.data || payload
+      };
+    }
+  });
+
+  register("messaging.send", {
+    buildRequest: function (params, ctx) {
+      var convUrn = lib.reqString(params, "conversation_urn", 240);
+      var text = lib.reqString(params, "text", 8000);
+      var mailboxURN = lib.reqString(params, "mailbox_urn", 200);
+      var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+      headers["content-type"] = "application/json";
+      return {
+        method: "POST",
+        url: ctx.baseUrl + "/voyager/api/voyagerMessagingDashMessengerMessages?action=createMessage",
+        query: {},
+        headers: headers,
+        body: JSON.stringify({
+          message: {
+            body: { attributes: [], text: text },
+            originToken: "workey-" + Date.now(),
+            renderContentUnions: []
+          },
+          mailboxUrn: mailboxURN,
+          trackingId: "workey-" + Date.now(),
+          dedupeByClientGeneratedToken: false,
+          hostRecipientUrns: [],
+          conversationUrn: convUrn
+        })
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var convUrn = lib.reqString(params, "conversation_urn", 240);
+      var payload = res.body ? lib.parseJSON(res.body) : {};
+      return { sent: true, conversation_urn: convUrn, data: payload.data || payload };
+    }
+  });
+
+  register("messaging.seen", {
+    buildRequest: function (params, ctx) {
+      var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+      headers["content-type"] = "application/json";
+      return {
+        method: "POST",
+        url: ctx.baseUrl + "/voyager/api/voyagerMessagingDashMessagingBadge?action=markAllMessagesAsSeen",
+        query: {},
+        headers: headers,
+        body: "{}"
+      };
+    },
+
+    parseResponse: function (res) {
+      lib.assertStatus(res);
+      return { marked_seen: true };
+    }
+  });
+
+  register("account.settings", {
+    buildRequest: function (params, ctx) {
+      return {
+        method: "GET",
+        url: ctx.baseUrl + "/voyager/api/graphql?includeWebMetadata=true&variables=()&queryId=voyagerDashMySettings.8fdc6cac2e41f88f83e8d17dc78ac26c",
+        query: {},
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res) {
+      lib.assertStatus(res);
+      var payload = lib.parseJSON(res.body);
+      return {
+        data: payload.data || payload,
+        included_count: Array.isArray(payload.included) ? payload.included.length : 0
+      };
+    }
+  });
 })();

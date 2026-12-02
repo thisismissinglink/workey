@@ -1,6 +1,6 @@
 {
   "name": "linkedin",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "base_url": "https://www.linkedin.com",
   "common_js": "common.js",
   "operations": [
@@ -8,52 +8,169 @@
       "name": "jobs.search",
       "auth": "none",
       "script": "jobs_guest.js",
-      "description": "Search public LinkedIn job postings via the guest jobs endpoint.",
+      "description": "Search public LinkedIn job postings using the unauthenticated guest endpoint.",
       "params": [
-        { "name": "q", "type": "string", "description": "Keyword search query." },
-        { "name": "location", "type": "string", "description": "Location text filter." },
-        { "name": "geo_id", "type": "string", "description": "Numeric LinkedIn geo ID." },
+        { "name": "q", "type": "string", "description": "Search keywords." },
+        { "name": "location", "type": "string", "description": "Free-text location." },
+        { "name": "geo_id", "type": "string", "description": "Numeric LinkedIn geoId." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..975)." },
         { "name": "workplace", "type": "string", "description": "Workplace type: onsite, remote, or hybrid." },
         { "name": "experience", "type": "string", "description": "Experience level filter." },
         { "name": "employment_type", "type": "string", "description": "Employment type filter." },
-        { "name": "posted_within", "type": "string", "description": "Recency filter: 24h, week, or month." }
+        { "name": "posted_within", "type": "string", "description": "Time window: 24h, week, or month." }
       ]
     },
     {
       "name": "jobs.get",
       "auth": "none",
       "script": "jobs_guest.js",
-      "description": "Fetch full details for a public LinkedIn job posting via the guest endpoint.",
+      "description": "Fetch a public job posting by numeric ID via the guest endpoint.",
       "params": [
         { "name": "id", "type": "string", "required": true, "description": "Numeric LinkedIn job posting ID." }
       ]
     },
     {
+      "name": "jobs.detail",
+      "auth": "pool",
+      "script": "jobs_voyager.js",
+      "description": "Fetch full job posting JSON via the authenticated Voyager API.",
+      "params": [
+        { "name": "id", "type": "string", "required": true, "description": "Numeric LinkedIn job posting ID." }
+      ]
+    },
+    {
+      "name": "jobs.recommended",
+      "auth": "user",
+      "script": "jobs_voyager.js",
+      "description": "List recommended job cards for the authenticated user via Voyager JSON.",
+      "params": [
+        { "name": "count", "type": "integer", "description": "Maximum jobs to fetch (1..50)." },
+        { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." }
+      ]
+    },
+    {
+      "name": "jobs.tracker",
+      "auth": "user",
+      "script": "jobs_voyager.js",
+      "description": "List saved or applied jobs for the authenticated user via Voyager JSON.",
+      "params": [
+        { "name": "stage", "type": "string", "description": "Tracker stage: saved, applied, interview, or archived." },
+        { "name": "count", "type": "integer", "description": "Maximum jobs to fetch (1..50)." },
+        { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." }
+      ]
+    },
+    {
+      "name": "jobs.locations",
+      "auth": "pool",
+      "script": "jobs_voyager.js",
+      "description": "Autocomplete job locations (geoIds) via Voyager typeahead JSON.",
+      "params": [
+        { "name": "q", "type": "string", "required": true, "description": "Location search query." }
+      ]
+    },
+    {
+      "name": "jobs.companies",
+      "auth": "pool",
+      "script": "jobs_voyager.js",
+      "description": "Autocomplete companies (organization IDs) via Voyager typeahead JSON.",
+      "params": [
+        { "name": "q", "type": "string", "required": true, "description": "Company search query." }
+      ]
+    },
+    {
+      "name": "jobs.preferences",
+      "auth": "user",
+      "script": "jobs_voyager.js",
+      "description": "Fetch job seeker preferences for the authenticated user via Voyager GraphQL.",
+      "params": []
+    },
+    {
+      "name": "jobs.save",
+      "auth": "user",
+      "script": "jobs_voyager.js",
+      "description": "Save a job posting for the authenticated user (POST).",
+      "params": [
+        { "name": "id", "type": "string", "required": true, "description": "Numeric LinkedIn job posting ID." }
+      ]
+    },
+    {
+      "name": "jobs.unsave",
+      "auth": "user",
+      "script": "jobs_voyager.js",
+      "description": "Remove a saved job posting for the authenticated user (DELETE).",
+      "params": [
+        { "name": "id", "type": "string", "required": true, "description": "Numeric LinkedIn job posting ID." }
+      ]
+    },
+    {
+      "name": "auth.me",
+      "auth": "user",
+      "script": "auth.js",
+      "description": "Fetch the authenticated LinkedIn member's profile summary and fsd_profile_urn.",
+      "params": []
+    },
+    {
+      "name": "auth.validate",
+      "auth": "user",
+      "script": "auth.js",
+      "description": "Validate that the supplied LinkedIn session credentials are active.",
+      "params": []
+    },
+    {
       "name": "profile.get",
       "auth": "pool",
       "script": "profile.js",
-      "description": "Read a LinkedIn member profile by public slug.",
+      "description": "Fetch a member profile by public identifier slug.",
       "params": [
-        { "name": "slug", "type": "string", "required": true, "description": "Public profile slug." }
+        { "name": "slug", "type": "string", "required": true, "description": "LinkedIn profile vanity slug." }
+      ]
+    },
+    {
+      "name": "profile.details",
+      "auth": "pool",
+      "script": "profile.js",
+      "description": "Fetch a specific section of a member profile (experience, education, skills, certifications, projects, languages, volunteering, publications, honors, courses, organizations, patents, test-scores, recommendations).",
+      "params": [
+        { "name": "slug", "type": "string", "required": true, "description": "LinkedIn profile vanity slug." },
+        { "name": "section", "type": "string", "description": "Profile section name (default experience)." }
       ]
     },
     {
       "name": "profile.contact",
       "auth": "pool",
       "script": "profile.js",
-      "description": "Read contact information for a LinkedIn member profile.",
+      "description": "Fetch contact information for a member profile via Voyager GraphQL.",
       "params": [
-        { "name": "slug", "type": "string", "required": true, "description": "Public profile slug." }
+        { "name": "slug", "type": "string", "required": true, "description": "LinkedIn profile vanity slug." }
+      ]
+    },
+    {
+      "name": "profile.network_info",
+      "auth": "pool",
+      "script": "profile.js",
+      "description": "Fetch follower count, connection count, and connection distance for a profile.",
+      "params": [
+        { "name": "slug", "type": "string", "required": true, "description": "LinkedIn profile vanity slug." }
+      ]
+    },
+    {
+      "name": "profile.skills",
+      "auth": "pool",
+      "script": "profile.js",
+      "description": "List skills for a member profile.",
+      "params": [
+        { "name": "slug", "type": "string", "required": true, "description": "LinkedIn profile vanity slug." },
+        { "name": "count", "type": "integer", "description": "Maximum skills to fetch (1..100)." },
+        { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." }
       ]
     },
     {
       "name": "profile.posts",
       "auth": "pool",
       "script": "profile.js",
-      "description": "List recent posts shared by a LinkedIn member.",
+      "description": "List recent posts authored by a member profile.",
       "params": [
-        { "name": "slug", "type": "string", "required": true, "description": "Public profile slug." },
+        { "name": "slug", "type": "string", "required": true, "description": "LinkedIn profile vanity slug." },
         { "name": "count", "type": "integer", "description": "Maximum posts to fetch (1..30)." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." }
       ]
@@ -62,16 +179,16 @@
       "name": "company.get",
       "auth": "pool",
       "script": "company.js",
-      "description": "Read a LinkedIn company page by universal slug.",
+      "description": "Fetch a company profile by universal name slug.",
       "params": [
-        { "name": "slug", "type": "string", "required": true, "description": "Company universal slug." }
+        { "name": "slug", "type": "string", "required": true, "description": "Company universal name slug." }
       ]
     },
     {
       "name": "company.jobs",
       "auth": "pool",
       "script": "company.js",
-      "description": "List open job postings for a LinkedIn company ID.",
+      "description": "List open jobs posted by a company via Voyager JSON.",
       "params": [
         { "name": "company_id", "type": "string", "required": true, "description": "Numeric LinkedIn company ID." },
         { "name": "count", "type": "integer", "description": "Maximum jobs to fetch (1..50)." },
@@ -79,12 +196,64 @@
       ]
     },
     {
+      "name": "company.people",
+      "auth": "pool",
+      "script": "company.js",
+      "description": "List people working at a company via Voyager GraphQL search.",
+      "params": [
+        { "name": "company_id", "type": "string", "required": true, "description": "Numeric LinkedIn company ID." },
+        { "name": "q", "type": "string", "description": "Optional keyword filter." },
+        { "name": "count", "type": "integer", "description": "Maximum people to fetch (1..50)." },
+        { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." }
+      ]
+    },
+    {
+      "name": "company.posts",
+      "auth": "pool",
+      "script": "company.js",
+      "description": "List recent posts published by a company.",
+      "params": [
+        { "name": "slug", "type": "string", "required": true, "description": "Company universal name slug." },
+        { "name": "count", "type": "integer", "description": "Maximum posts to fetch (1..30)." },
+        { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." }
+      ]
+    },
+    {
+      "name": "company.follow",
+      "auth": "user",
+      "script": "company.js",
+      "description": "Follow a company (POST).",
+      "params": [
+        { "name": "company_id", "type": "string", "required": true, "description": "Numeric LinkedIn company ID." }
+      ]
+    },
+    {
+      "name": "company.unfollow",
+      "auth": "user",
+      "script": "company.js",
+      "description": "Unfollow a company (POST).",
+      "params": [
+        { "name": "company_id", "type": "string", "required": true, "description": "Numeric LinkedIn company ID." }
+      ]
+    },
+    {
       "name": "school.get",
       "auth": "pool",
       "script": "company.js",
-      "description": "Read a LinkedIn school page by universal slug.",
+      "description": "Fetch a school profile by universal name slug.",
       "params": [
-        { "name": "slug", "type": "string", "required": true, "description": "School universal slug." }
+        { "name": "slug", "type": "string", "required": true, "description": "School universal name slug." }
+      ]
+    },
+    {
+      "name": "feed.list",
+      "auth": "user",
+      "script": "feed.js",
+      "description": "List home feed updates for the authenticated user.",
+      "params": [
+        { "name": "count", "type": "integer", "description": "Maximum updates to fetch (1..30)." },
+        { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." },
+        { "name": "sort", "type": "string", "description": "Feed sort order: top or recent." }
       ]
     },
     {
@@ -93,131 +262,156 @@
       "script": "feed.js",
       "description": "Fetch a single LinkedIn post by activity ID or URN.",
       "params": [
-        { "name": "id", "type": "string", "required": true, "description": "Activity ID or post URN." }
+        { "name": "id", "type": "string", "required": true, "description": "Numeric activity ID or urn:li:activity:/urn:li:ugcPost: URN." }
       ]
     },
     {
       "name": "post.comments",
       "auth": "pool",
       "script": "feed.js",
-      "description": "Fetch comments on a LinkedIn post by activity ID or URN.",
+      "description": "List comments on a LinkedIn post.",
       "params": [
-        { "name": "id", "type": "string", "required": true, "description": "Activity ID or post URN." },
+        { "name": "id", "type": "string", "required": true, "description": "Numeric activity ID or post URN." },
         { "name": "count", "type": "integer", "description": "Maximum comments to fetch (1..50)." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." }
+      ]
+    },
+    {
+      "name": "post.reactions",
+      "auth": "pool",
+      "script": "feed.js",
+      "description": "List reactions on a LinkedIn post.",
+      "params": [
+        { "name": "id", "type": "string", "required": true, "description": "Numeric activity ID or post URN." },
+        { "name": "count", "type": "integer", "description": "Maximum reactions to fetch (1..50)." },
+        { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." }
+      ]
+    },
+    {
+      "name": "post.create",
+      "auth": "user",
+      "script": "feed.js",
+      "description": "Publish a new text post for the authenticated user (POST).",
+      "params": [
+        { "name": "text", "type": "string", "required": true, "description": "Post text content (1..3000 chars)." },
+        { "name": "visibility", "type": "string", "description": "Post visibility: anyone or connections." }
+      ]
+    },
+    {
+      "name": "post.delete",
+      "auth": "user",
+      "script": "feed.js",
+      "description": "Delete a post authored by the authenticated user (DELETE).",
+      "params": [
+        { "name": "id", "type": "string", "required": true, "description": "Numeric activity ID or post URN." }
+      ]
+    },
+    {
+      "name": "post.react",
+      "auth": "user",
+      "script": "feed.js",
+      "description": "Add a reaction to a LinkedIn post (POST).",
+      "params": [
+        { "name": "id", "type": "string", "required": true, "description": "Numeric activity ID or post URN." },
+        { "name": "type", "type": "string", "description": "Reaction type: like, celebrate, love, insightful, support, or funny." }
+      ]
+    },
+    {
+      "name": "post.unreact",
+      "auth": "user",
+      "script": "feed.js",
+      "description": "Remove a reaction from a LinkedIn post (DELETE).",
+      "params": [
+        { "name": "id", "type": "string", "required": true, "description": "Numeric activity ID or post URN." }
+      ]
+    },
+    {
+      "name": "post.comment",
+      "auth": "user",
+      "script": "feed.js",
+      "description": "Post a comment on a LinkedIn post (POST).",
+      "params": [
+        { "name": "id", "type": "string", "required": true, "description": "Numeric activity ID or post URN." },
+        { "name": "text", "type": "string", "required": true, "description": "Comment text (1..1250 chars)." }
       ]
     },
     {
       "name": "search.people",
       "auth": "pool",
       "script": "search.js",
-      "description": "Search LinkedIn people.",
+      "description": "Search LinkedIn people via Voyager GraphQL.",
       "params": [
-        { "name": "q", "type": "string", "required": true, "description": "Search query." },
+        { "name": "q", "type": "string", "required": true, "description": "Search keywords." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." },
-        { "name": "count", "type": "integer", "description": "Maximum results to fetch (1..50)." },
+        { "name": "count", "type": "integer", "description": "Maximum results per page (1..50)." },
         { "name": "current_company_id", "type": "string", "description": "Optional numeric current company ID filter." },
-        { "name": "geo_id", "type": "string", "description": "Optional numeric geography ID filter." }
+        { "name": "geo_id", "type": "string", "description": "Optional numeric geoId location filter." }
       ]
     },
     {
       "name": "search.companies",
       "auth": "pool",
       "script": "search.js",
-      "description": "Search LinkedIn companies.",
+      "description": "Search LinkedIn companies via Voyager GraphQL.",
       "params": [
-        { "name": "q", "type": "string", "required": true, "description": "Search query." },
+        { "name": "q", "type": "string", "required": true, "description": "Search keywords." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." },
-        { "name": "count", "type": "integer", "description": "Maximum results to fetch (1..50)." }
+        { "name": "count", "type": "integer", "description": "Maximum results per page (1..50)." }
       ]
     },
     {
       "name": "search.posts",
       "auth": "pool",
       "script": "search.js",
-      "description": "Search LinkedIn posts.",
+      "description": "Search LinkedIn posts/content via Voyager GraphQL.",
       "params": [
-        { "name": "q", "type": "string", "required": true, "description": "Search query." },
+        { "name": "q", "type": "string", "required": true, "description": "Search keywords." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." },
-        { "name": "count", "type": "integer", "description": "Maximum results to fetch (1..50)." }
+        { "name": "count", "type": "integer", "description": "Maximum results per page (1..50)." }
       ]
     },
     {
       "name": "search.schools",
       "auth": "pool",
       "script": "search.js",
-      "description": "Search LinkedIn schools.",
+      "description": "Search LinkedIn schools via Voyager GraphQL.",
       "params": [
-        { "name": "q", "type": "string", "required": true, "description": "Search query." },
+        { "name": "q", "type": "string", "required": true, "description": "Search keywords." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." },
-        { "name": "count", "type": "integer", "description": "Maximum results to fetch (1..50)." }
+        { "name": "count", "type": "integer", "description": "Maximum results per page (1..50)." }
       ]
     },
     {
       "name": "search.groups",
       "auth": "pool",
       "script": "search.js",
-      "description": "Search LinkedIn groups.",
+      "description": "Search LinkedIn groups via Voyager GraphQL.",
       "params": [
-        { "name": "q", "type": "string", "required": true, "description": "Search query." },
+        { "name": "q", "type": "string", "required": true, "description": "Search keywords." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." },
-        { "name": "count", "type": "integer", "description": "Maximum results to fetch (1..50)." }
+        { "name": "count", "type": "integer", "description": "Maximum results per page (1..50)." }
       ]
     },
     {
       "name": "search.events",
       "auth": "pool",
       "script": "search.js",
-      "description": "Search LinkedIn events.",
+      "description": "Search LinkedIn events via Voyager GraphQL.",
       "params": [
-        { "name": "q", "type": "string", "required": true, "description": "Search query." },
+        { "name": "q", "type": "string", "required": true, "description": "Search keywords." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." },
-        { "name": "count", "type": "integer", "description": "Maximum results to fetch (1..50)." }
+        { "name": "count", "type": "integer", "description": "Maximum results per page (1..50)." }
       ]
     },
     {
       "name": "search.all",
       "auth": "pool",
       "script": "search.js",
-      "description": "Search across all LinkedIn entity categories.",
+      "description": "Run a blended LinkedIn search across all entity types via Voyager GraphQL.",
       "params": [
-        { "name": "q", "type": "string", "required": true, "description": "Search query." },
+        { "name": "q", "type": "string", "required": true, "description": "Search keywords." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." },
-        { "name": "count", "type": "integer", "description": "Maximum results to fetch (1..50)." }
-      ]
-    },
-    {
-      "name": "auth.me",
-      "auth": "user",
-      "script": "auth.js",
-      "description": "Return the authenticated LinkedIn member profile summary."
-    },
-    {
-      "name": "auth.validate",
-      "auth": "user",
-      "script": "auth.js",
-      "description": "Validate that the user session cookies are active."
-    },
-    {
-      "name": "feed.list",
-      "auth": "user",
-      "script": "feed.js",
-      "description": "List posts from the authenticated user's home feed.",
-      "params": [
-        { "name": "count", "type": "integer", "description": "Maximum posts to fetch (1..30)." },
-        { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." },
-        { "name": "sort", "type": "string", "description": "Feed sort order: top or recent." }
-      ]
-    },
-    {
-      "name": "jobs.tracker",
-      "auth": "user",
-      "script": "jobs_voyager.js",
-      "description": "List tracked jobs for the authenticated user.",
-      "params": [
-        { "name": "stage", "type": "string", "description": "Job stage: saved, applied, interview, or archived." },
-        { "name": "count", "type": "integer", "description": "Maximum items to fetch (1..50)." },
-        { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." }
+        { "name": "count", "type": "integer", "description": "Maximum results per page (1..50)." }
       ]
     },
     {
@@ -231,10 +425,26 @@
       ]
     },
     {
+      "name": "notifications.badge",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Fetch unseen notification badge count for the authenticated user.",
+      "params": []
+    },
+    {
+      "name": "notifications.mark_read",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Mark a notification card as read (POST).",
+      "params": [
+        { "name": "urn", "type": "string", "required": true, "description": "Notification card entity URN." }
+      ]
+    },
+    {
       "name": "network.connections",
       "auth": "user",
       "script": "social.js",
-      "description": "List first-degree connections for the authenticated user.",
+      "description": "List 1st-degree connections for the authenticated user.",
       "params": [
         { "name": "count", "type": "integer", "description": "Maximum connections to fetch (1..50)." },
         { "name": "start", "type": "integer", "description": "Zero-based pagination offset (0..1000)." }
@@ -244,7 +454,7 @@
       "name": "network.invitations",
       "auth": "user",
       "script": "social.js",
-      "description": "List received or sent network invitations.",
+      "description": "List pending received or sent connection invitations.",
       "params": [
         { "name": "direction", "type": "string", "description": "Invitation direction: received or sent." },
         { "name": "count", "type": "integer", "description": "Maximum invitations to fetch (1..50)." },
@@ -252,13 +462,104 @@
       ]
     },
     {
+      "name": "network.invite",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Send a connection invitation to a member profile (POST).",
+      "params": [
+        { "name": "profile_urn", "type": "string", "required": true, "description": "Target profile URN (urn:li:fsd_profile:...)." },
+        { "name": "message", "type": "string", "description": "Optional custom invitation note (<= 300 chars)." }
+      ]
+    },
+    {
+      "name": "network.invitation_respond",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Accept or ignore a pending connection invitation (POST).",
+      "params": [
+        { "name": "id", "type": "string", "required": true, "description": "Numeric invitation ID." },
+        { "name": "action", "type": "string", "description": "Response action: accept or ignore." },
+        { "name": "shared_secret", "type": "string", "description": "Optional invitation shared secret." }
+      ]
+    },
+    {
+      "name": "network.connection_remove",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Remove an existing 1st-degree connection (POST).",
+      "params": [
+        { "name": "profile_urn", "type": "string", "required": true, "description": "Connected member profile URN." }
+      ]
+    },
+    {
+      "name": "network.follow",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Follow a member profile (POST).",
+      "params": [
+        { "name": "profile_urn", "type": "string", "required": true, "description": "Target member profile URN." }
+      ]
+    },
+    {
+      "name": "network.unfollow",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Unfollow a member profile (POST).",
+      "params": [
+        { "name": "profile_urn", "type": "string", "required": true, "description": "Target member profile URN." }
+      ]
+    },
+    {
       "name": "messaging.conversations",
       "auth": "user",
       "script": "social.js",
-      "description": "List messaging conversations for the authenticated user.",
+      "description": "List messaging conversations for the authenticated user via Voyager Messaging GraphQL.",
       "params": [
         { "name": "mailbox_urn", "type": "string", "required": true, "description": "Mailbox URN (urn:li:fsd_profile:...), returned as fsd_profile_urn by auth.me." }
       ]
+    },
+    {
+      "name": "messaging.messages",
+      "auth": "user",
+      "script": "social.js",
+      "description": "List messages in a conversation via Voyager Messaging GraphQL.",
+      "params": [
+        { "name": "conversation_urn", "type": "string", "required": true, "description": "Conversation URN (urn:li:msg_conversation:...)." }
+      ]
+    },
+    {
+      "name": "messaging.mailbox_counts",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Fetch unread/mailbox message counts via Voyager Messaging GraphQL.",
+      "params": [
+        { "name": "mailbox_urn", "type": "string", "required": true, "description": "Mailbox URN (urn:li:fsd_profile:...)." }
+      ]
+    },
+    {
+      "name": "messaging.send",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Send a text message in an existing conversation (POST).",
+      "params": [
+        { "name": "conversation_urn", "type": "string", "required": true, "description": "Conversation URN." },
+        { "name": "mailbox_urn", "type": "string", "required": true, "description": "Sender mailbox URN (urn:li:fsd_profile:...)." },
+        { "name": "text", "type": "string", "required": true, "description": "Message text (1..8000 chars)." }
+      ]
+    },
+    {
+      "name": "messaging.seen",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Mark all messages as seen (POST).",
+      "params": []
+    },
+    {
+      "name": "account.settings",
+      "auth": "user",
+      "script": "social.js",
+      "description": "Fetch account settings for the authenticated user via Voyager GraphQL.",
+      "params": []
     }
   ]
 }

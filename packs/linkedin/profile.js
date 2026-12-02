@@ -253,4 +253,139 @@
       };
     }
   });
+
+  var SECTION_TYPES = {
+    experience: "com.linkedin.voyager.dash.identity.profile.Position",
+    education: "com.linkedin.voyager.dash.identity.profile.Education",
+    skills: "com.linkedin.voyager.dash.identity.profile.Skill",
+    certifications: "com.linkedin.voyager.dash.identity.profile.Certification",
+    projects: "com.linkedin.voyager.dash.identity.profile.Project",
+    languages: "com.linkedin.voyager.dash.identity.profile.Language",
+    volunteering: "com.linkedin.voyager.dash.identity.profile.VolunteerExperience",
+    publications: "com.linkedin.voyager.dash.identity.profile.Publication",
+    honors: "com.linkedin.voyager.dash.identity.profile.Honor",
+    courses: "com.linkedin.voyager.dash.identity.profile.Course",
+    organizations: "com.linkedin.voyager.dash.identity.profile.Organization",
+    patents: "com.linkedin.voyager.dash.identity.profile.Patent",
+    "test-scores": "com.linkedin.voyager.dash.identity.profile.TestScore",
+    recommendations: "com.linkedin.voyager.dash.identity.profile.Recommendation"
+  };
+
+  register("profile.details", {
+    buildRequest: function (params, ctx) {
+      var slug = lib.reqSlug(params, "slug");
+      lib.optEnum(params, "section", SECTION_TYPES, SECTION_TYPES.experience);
+      return {
+        method: "GET",
+        url: ctx.baseUrl + "/voyager/api/identity/dash/profiles",
+        query: {
+          q: "memberIdentity",
+          memberIdentity: slug,
+          decorationId: "com.linkedin.voyager.dash.deco.identity.profile.FullProfileWithEntities-93"
+        },
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var slug = lib.reqSlug(params, "slug");
+      var section = (lib.optString(params, "section", 40) || "experience").toLowerCase();
+      var targetType = lib.optEnum(params, "section", SECTION_TYPES, SECTION_TYPES.experience);
+      var payload = lib.parseJSON(res.body);
+      var byUrn = lib.indexIncluded(payload);
+      var profile = findProfileEntity(payload, byUrn);
+      if (!profile) {
+        throw new Error("not_found: profile '" + slug + "' not found");
+      }
+      var items = extractCollection(payload, targetType, function (ent) {
+        return {
+          urn: ent.entityUrn || "",
+          title: lib.textOf(ent.title) || lib.textOf(ent.name) || lib.textOf(ent.schoolName) || "",
+          subtitle: lib.textOf(ent.companyName) || lib.textOf(ent.authority) || lib.textOf(ent.degreeName) || lib.textOf(ent.publisher) || lib.textOf(ent.proficiency) || "",
+          description: lib.textOf(ent.description) || lib.textOf(ent.recommendationText) || "",
+          date_range: ent.dateRange || null,
+          url: typeof ent.url === "string" ? ent.url : ""
+        };
+      });
+      return {
+        slug: slug,
+        section: section,
+        items: items,
+        count: items.length
+      };
+    }
+  });
+
+  register("profile.network_info", {
+    buildRequest: function (params, ctx) {
+      var slug = lib.reqSlug(params, "slug");
+      return {
+        method: "GET",
+        url: ctx.baseUrl + "/voyager/api/identity/profiles/" + encodeURIComponent(slug) + "/networkinfo",
+        query: {},
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var slug = lib.reqSlug(params, "slug");
+      var payload = lib.parseJSON(res.body);
+      var data = payload.data || payload;
+      return {
+        slug: slug,
+        followers_count: typeof data.followersCount === "number" ? data.followersCount : null,
+        connections_count: typeof data.connectionsCount === "number" ? data.connectionsCount : null,
+        followable: data.followable === true,
+        following: data.following === true,
+        distance: data.distance && typeof data.distance.value === "string" ? data.distance.value : ""
+      };
+    }
+  });
+
+  register("profile.skills", {
+    buildRequest: function (params, ctx) {
+      var slug = lib.reqSlug(params, "slug");
+      var count = lib.optInt(params, "count", 50, 1, 100);
+      var start = lib.optInt(params, "start", 0, 0, 1000);
+      return {
+        method: "GET",
+        url: ctx.baseUrl + "/voyager/api/identity/profiles/" + encodeURIComponent(slug) + "/skills",
+        query: {
+          count: String(count),
+          start: String(start)
+        },
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var slug = lib.reqSlug(params, "slug");
+      var count = lib.optInt(params, "count", 50, 1, 100);
+      var start = lib.optInt(params, "start", 0, 0, 1000);
+      var payload = lib.parseJSON(res.body);
+      var byUrn = lib.indexIncluded(payload);
+      var elements = lib.extractElements(payload, byUrn);
+      var items = [];
+      for (var i = 0; i < elements.length; i++) {
+        var sk = elements[i];
+        if (sk && typeof sk === "object" && sk.name) {
+          items.push({
+            urn: sk.entityUrn || "",
+            name: lib.textOf(sk.name)
+          });
+        }
+      }
+      var paging = lib.pagingInfo(payload, start, count);
+      return {
+        slug: slug,
+        items: items,
+        start: paging.start,
+        count: items.length,
+        total: paging.total
+      };
+    }
+  });
 })();

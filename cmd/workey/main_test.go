@@ -254,8 +254,8 @@ func assertHealthAndOperations(t *testing.T, client *http.Client, baseURL string
 	if health.ScriptsDigest == "" {
 		t.Fatalf("health scripts_digest is empty")
 	}
-	if health.OperationsCount != 25 {
-		t.Fatalf("health operations_count = %d, want 25", health.OperationsCount)
+	if health.OperationsCount != 57 {
+		t.Fatalf("health operations_count = %d, want 57", health.OperationsCount)
 	}
 
 	status, body = doSignedGET(t, client, baseURL+"/v1/operations")
@@ -281,8 +281,8 @@ func assertHealthAndOperations(t *testing.T, client *http.Client, baseURL string
 	if opsResp.ScriptsDigest == "" {
 		t.Fatalf("operations scripts_digest is empty")
 	}
-	if len(opsResp.Operations) != 25 {
-		t.Fatalf("len(operations) = %d, want 25", len(opsResp.Operations))
+	if len(opsResp.Operations) != 57 {
+		t.Fatalf("len(operations) = %d, want 57", len(opsResp.Operations))
 	}
 }
 

@@ -1080,7 +1080,7 @@ func TestUnixSocketEndToEndIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = opsResp.Body.Close()
-	if opsResp.StatusCode != http.StatusOK || opsBody.Pack != "linkedin" || opsBody.PackVersion != "2.0.0" || len(opsBody.Operations) == 0 {
+	if opsResp.StatusCode != http.StatusOK || opsBody.Pack != "linkedin" || opsBody.PackVersion != "2.1.0" || len(opsBody.Operations) != 57 {
 		t.Fatalf("unexpected operations response (%d): %+v", opsResp.StatusCode, opsBody)
 	}
 

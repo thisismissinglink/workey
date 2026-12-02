@@ -88,11 +88,11 @@ function loadPackEngine() {
 
 const engine = loadPackEngine();
 
-test("manifest declares all 25 operations and every script registers them", () => {
+test("manifest declares all 57 operations and every script registers them", () => {
   assert.equal(engine.manifest.name, "linkedin");
-  assert.equal(engine.manifest.version, "2.0.0");
+  assert.equal(engine.manifest.version, "2.1.0");
   assert.equal(engine.manifest.base_url, "https://www.linkedin.com");
-  assert.equal(engine.manifest.operations.length, 25);
+  assert.equal(engine.manifest.operations.length, 57);
 
   for (const op of engine.manifest.operations) {
     assert.ok(engine.registry[op.name], `missing handler for ${op.name}`);
@@ -395,7 +395,8 @@ test("company.get, company.jobs, and school.get parse Voyager fixtures", () => {
   assert.equal(school.url, "https://www.linkedin.com/school/mit/");
 
   const jobsReq = engine.buildRequest("company.jobs", { company_id: "500", count: 15, start: 5 });
-  assert.match(jobsReq.query.query, /company:List\(500\)/);
+  assert.match(jobsReq.url, /company:List\(500\)/);
+  assert.deepEqual(jobsReq.query, {});
   const jobs = engine.parseResponse("company.jobs", {
     status: 200,
     body: JSON.stringify({

@@ -113,14 +113,11 @@
       var start = lib.optInt(params, "start", 0, 0, 1000);
       return {
         method: "GET",
-        url: ctx.baseUrl + "/voyager/api/voyagerJobsDashJobCards",
-        query: {
-          decorationId: "com.linkedin.voyager.dash.deco.jobs.search.JobSearchCardsCollection-174",
-          q: "jobSearch",
-          query: "(origin:COMPANY_PAGE_JOBS_CLUSTER_EXPANSION,selectedFilters:(company:List(" + companyId + ")),spellCorrectionEnabled:true)",
-          count: String(count),
-          start: String(start)
-        },
+        url: ctx.baseUrl +
+          "/voyager/api/voyagerJobsDashJobCards?decorationId=com.linkedin.voyager.dash.deco.jobs.search.JobSearchCardsCollection-220" +
+          "&q=jobSearch&query=(origin:COMPANY_PAGE_JOBS_CLUSTER_EXPANSION,selectedFilters:(company:List(" +
+          companyId + ")),spellCorrectionEnabled:true)&count=" + count + "&start=" + start,
+        query: {},
         headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
       };
     },
@@ -136,7 +133,9 @@
 
       var items = [];
       for (var i = 0; i < elements.length; i++) {
-        var job = lib.normalizeJobCard(elements[i], byUrn);
+        var el = elements[i];
+        var cardRef = el && el.jobCardUnion && (el.jobCardUnion["*jobPostingCard"] || el.jobCardUnion.jobPostingCard);
+        var job = lib.normalizeJobCard(cardRef ? lib.resolveRef(cardRef, byUrn) : el, byUrn);
         if (job) {
           items.push(job);
         }
@@ -152,4 +151,129 @@
       };
     }
   });
+
+  register("company.people", {
+    buildRequest: function (params, ctx) {
+      var companyId = lib.reqNumericID(params, "company_id");
+      var start = lib.optInt(params, "start", 0, 0, 1000);
+      lib.optInt(params, "count", 10, 1, 50);
+      var q = lib.optString(params, "q", 120);
+      var kwPart = q ? "keywords:" + encodeURIComponent(q.replace(/([():,\\])/g, "\\$1")) + "," : "";
+      var variables = "(start:" + start + ",origin:FACETED_SEARCH,query:(" + kwPart +
+        "flagshipSearchIntent:SEARCH_SRP,queryParameters:List((key:currentCompany,value:List(" +
+        companyId + ")),(key:resultType,value:List(PEOPLE))),includeFiltersInResponse:false))";
+      return {
+        method: "GET",
+        url: ctx.baseUrl +
+          "/voyager/api/graphql?variables=" + variables +
+          "&queryId=voyagerSearchDashClusters.52fec77d08aa4598c8a056ca6bce6c11",
+        query: {},
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var companyId = lib.reqNumericID(params, "company_id");
+      var count = lib.optInt(params, "count", 10, 1, 50);
+      var start = lib.optInt(params, "start", 0, 0, 1000);
+      var payload = lib.parseJSON(res.body);
+      var items = [];
+      if (Array.isArray(payload.included)) {
+        for (var i = 0; i < payload.included.length && items.length < count; i++) {
+          var inc = payload.included[i];
+          if (inc && typeof inc === "object" &&
+              (inc.$type === "com.linkedin.voyager.dash.search.EntityResultViewModel" || (inc.title && inc.navigationUrl))) {
+            items.push({
+              urn: inc.trackingUrn || inc.entityUrn || "",
+              title: lib.textOf(inc.title),
+              subtitle: lib.textOf(inc.primarySubtitle),
+              location: lib.textOf(inc.secondarySubtitle),
+              url: typeof inc.navigationUrl === "string" ? inc.navigationUrl : ""
+            });
+          }
+        }
+      }
+      var paging = lib.pagingInfo(payload, start, count);
+      return {
+        company_id: companyId,
+        items: items,
+        start: paging.start,
+        count: items.length,
+        total: paging.total
+      };
+    }
+  });
+
+  register("company.posts", {
+    buildRequest: function (params, ctx) {
+      var slug = lib.reqSlug(params, "slug");
+      var count = lib.optInt(params, "count", 10, 1, 30);
+      var start = lib.optInt(params, "start", 0, 0, 1000);
+      return {
+        method: "GET",
+        url: ctx.baseUrl + "/voyager/api/feed/updatesV2",
+        query: {
+          q: "companyFeedByUniversalName",
+          companyUniversalName: slug,
+          moduleKey: "ORGANIZATION_MEMBER_FEED_DESKTOP",
+          count: String(count),
+          start: String(start)
+        },
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var slug = lib.reqSlug(params, "slug");
+      var count = lib.optInt(params, "count", 10, 1, 30);
+      var start = lib.optInt(params, "start", 0, 0, 1000);
+      var payload = lib.parseJSON(res.body);
+      var byUrn = lib.indexIncluded(payload);
+      var elements = lib.extractElements(payload, byUrn);
+      var items = [];
+      for (var i = 0; i < elements.length; i++) {
+        var post = lib.normalizePost(elements[i], byUrn);
+        if (post) {
+          items.push(post);
+        }
+      }
+      var paging = lib.pagingInfo(payload, start, count);
+      return {
+        slug: slug,
+        items: items,
+        start: paging.start,
+        count: items.length,
+        total: paging.total
+      };
+    }
+  });
+
+  function registerCompanyFollow(opName, following) {
+    register(opName, {
+      buildRequest: function (params, ctx) {
+        var companyId = lib.reqNumericID(params, "company_id");
+        var followUrn = "urn:li:fs_followingInfo:urn:li:company:" + companyId;
+        var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+        headers["content-type"] = "application/json";
+        return {
+          method: "POST",
+          url: ctx.baseUrl + "/voyager/api/feed/follows/" + encodeURIComponent(followUrn),
+          query: {},
+          headers: headers,
+          body: JSON.stringify({ patch: { $set: { following: following } } })
+        };
+      },
+
+      parseResponse: function (res, params) {
+        lib.assertStatus(res);
+        var companyId = lib.reqNumericID(params, "company_id");
+        return { company_id: companyId, following: following };
+      }
+    });
+  }
+
+  registerCompanyFollow("company.follow", true);
+  registerCompanyFollow("company.unfollow", false);
 })();

@@ -170,4 +170,201 @@
       };
     }
   });
+
+  var REACTION_TYPES = {
+    like: "LIKE",
+    praise: "PRAISE",
+    celebrate: "PRAISE",
+    empathy: "EMPATHY",
+    love: "EMPATHY",
+    interest: "INTEREST",
+    insightful: "INTEREST",
+    appreciation: "APPRECIATION",
+    support: "APPRECIATION",
+    entertainment: "ENTERTAINMENT",
+    funny: "ENTERTAINMENT"
+  };
+
+  register("post.reactions", {
+    buildRequest: function (params, ctx) {
+      var urn = lib.extractActivityURN(params, "id");
+      var count = lib.optInt(params, "count", 20, 1, 50);
+      var start = lib.optInt(params, "start", 0, 0, 1000);
+      return {
+        method: "GET",
+        url: ctx.baseUrl + "/voyager/api/voyagerSocialDashReactions",
+        query: {
+          q: "reactionType",
+          threadUrn: urn,
+          count: String(count),
+          start: String(start)
+        },
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var urn = lib.extractActivityURN(params, "id");
+      var count = lib.optInt(params, "count", 20, 1, 50);
+      var start = lib.optInt(params, "start", 0, 0, 1000);
+      var payload = lib.parseJSON(res.body);
+      var byUrn = lib.indexIncluded(payload);
+      var elements = lib.extractElements(payload, byUrn);
+      var items = [];
+      for (var i = 0; i < elements.length; i++) {
+        var r = elements[i];
+        if (!r || typeof r !== "object") {
+          continue;
+        }
+        var actor = r.reactorLockup ? {
+          name: lib.textOf(r.reactorLockup.title),
+          headline: lib.textOf(r.reactorLockup.subtitle),
+          url: typeof r.reactorLockup.navigationUrl === "string" ? r.reactorLockup.navigationUrl : ""
+        } : null;
+        items.push({
+          urn: r.entityUrn || "",
+          reaction_type: typeof r.reactionType === "string" ? r.reactionType : "",
+          actor: actor
+        });
+      }
+      var paging = lib.pagingInfo(payload, start, count);
+      return {
+        post_id: lib.urnID(urn),
+        urn: urn,
+        items: items,
+        start: paging.start,
+        count: items.length,
+        total: paging.total
+      };
+    }
+  });
+
+  register("post.create", {
+    buildRequest: function (params, ctx) {
+      var text = lib.reqString(params, "text", 3000);
+      var visibility = lib.optEnum(params, "visibility", {
+        anyone: "ANYONE",
+        connections: "CONNECTIONS_ONLY"
+      }, "ANYONE");
+      var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+      headers["content-type"] = "application/json";
+      return {
+        method: "POST",
+        url: ctx.baseUrl + "/voyager/api/contentcreation/normShares",
+        query: {},
+        headers: headers,
+        body: JSON.stringify({
+          visibleToConnectionsOnly: visibility === "CONNECTIONS_ONLY",
+          externalAudienceProviders: [],
+          commentaryV2: { text: text, attributes: [] },
+          origin: "FEED",
+          allowedCommentersScope: "ALL",
+          postState: "PUBLISHED"
+        })
+      };
+    },
+
+    parseResponse: function (res) {
+      lib.assertStatus(res);
+      var payload = res.body ? lib.parseJSON(res.body) : {};
+      var data = payload.data || payload;
+      var urn = (data && (data.urn || data.entityUrn || data.value)) || "";
+      return {
+        created: true,
+        urn: typeof urn === "string" ? urn : "",
+        id: typeof urn === "string" ? lib.urnID(urn) : ""
+      };
+    }
+  });
+
+  register("post.delete", {
+    buildRequest: function (params, ctx) {
+      var urn = lib.extractActivityURN(params, "id");
+      return {
+        method: "DELETE",
+        url: ctx.baseUrl + "/voyager/api/contentcreation/normShares/" + encodeURIComponent(urn),
+        query: {},
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var urn = lib.extractActivityURN(params, "id");
+      return { deleted: true, urn: urn, id: lib.urnID(urn) };
+    }
+  });
+
+  register("post.react", {
+    buildRequest: function (params, ctx) {
+      var urn = lib.extractActivityURN(params, "id");
+      var reactionType = lib.optEnum(params, "type", REACTION_TYPES, "LIKE");
+      var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+      headers["content-type"] = "application/json";
+      return {
+        method: "POST",
+        url: ctx.baseUrl + "/voyager/api/voyagerSocialDashReactions?threadUrn=" + encodeURIComponent(urn),
+        query: {},
+        headers: headers,
+        body: JSON.stringify({ reactionType: reactionType })
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var urn = lib.extractActivityURN(params, "id");
+      var reactionType = lib.optEnum(params, "type", REACTION_TYPES, "LIKE");
+      return { reacted: true, urn: urn, type: reactionType };
+    }
+  });
+
+  register("post.unreact", {
+    buildRequest: function (params, ctx) {
+      var urn = lib.extractActivityURN(params, "id");
+      return {
+        method: "DELETE",
+        url: ctx.baseUrl + "/voyager/api/voyagerSocialDashReactions/" + encodeURIComponent(urn),
+        query: {},
+        headers: lib.cloneHeaders(lib.VOYAGER_HEADERS)
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var urn = lib.extractActivityURN(params, "id");
+      return { reacted: false, urn: urn };
+    }
+  });
+
+  register("post.comment", {
+    buildRequest: function (params, ctx) {
+      var urn = lib.extractActivityURN(params, "id");
+      var text = lib.reqString(params, "text", 1250);
+      var headers = lib.cloneHeaders(lib.VOYAGER_HEADERS);
+      headers["content-type"] = "application/json";
+      return {
+        method: "POST",
+        url: ctx.baseUrl + "/voyager/api/feed/comments",
+        query: {},
+        headers: headers,
+        body: JSON.stringify({
+          threadId: urn,
+          commentV2: { text: text, attributes: [] }
+        })
+      };
+    },
+
+    parseResponse: function (res, params) {
+      lib.assertStatus(res);
+      var urn = lib.extractActivityURN(params, "id");
+      var payload = res.body ? lib.parseJSON(res.body) : {};
+      var data = payload.data || payload;
+      return {
+        created: true,
+        post_urn: urn,
+        comment_urn: (data && typeof data.urn === "string") ? data.urn : ""
+      };
+    }
+  });
 })();

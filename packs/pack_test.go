@@ -67,39 +67,71 @@ func TestLinkedInPackLoadsAndCompiles(t *testing.T) {
 	if m.Name != "linkedin" {
 		t.Fatalf("manifest name = %q, want %q", m.Name, "linkedin")
 	}
-	if m.Version != "2.0.0" {
-		t.Fatalf("manifest version = %q, want %q", m.Version, "2.0.0")
+	if m.Version != "2.1.0" {
+		t.Fatalf("manifest version = %q, want %q", m.Version, "2.1.0")
 	}
 	if m.BaseURL != "https://www.linkedin.com" {
 		t.Fatalf("manifest base_url = %q, want %q", m.BaseURL, "https://www.linkedin.com")
 	}
 
 	expectedAuth := map[string]string{
-		"jobs.search":             runtime.AuthNone,
-		"jobs.get":                runtime.AuthNone,
-		"profile.get":             runtime.AuthPool,
-		"profile.contact":         runtime.AuthPool,
-		"profile.posts":           runtime.AuthPool,
-		"company.get":             runtime.AuthPool,
-		"company.jobs":            runtime.AuthPool,
-		"school.get":              runtime.AuthPool,
-		"post.get":                runtime.AuthPool,
-		"post.comments":           runtime.AuthPool,
-		"search.people":           runtime.AuthPool,
-		"search.companies":        runtime.AuthPool,
-		"search.posts":            runtime.AuthPool,
-		"search.schools":          runtime.AuthPool,
-		"search.groups":           runtime.AuthPool,
-		"search.events":           runtime.AuthPool,
-		"search.all":              runtime.AuthPool,
-		"auth.me":                 runtime.AuthUser,
-		"auth.validate":           runtime.AuthUser,
-		"feed.list":               runtime.AuthUser,
-		"jobs.tracker":            runtime.AuthUser,
-		"notifications.list":      runtime.AuthUser,
-		"network.connections":     runtime.AuthUser,
-		"network.invitations":     runtime.AuthUser,
-		"messaging.conversations": runtime.AuthUser,
+		"jobs.search":                runtime.AuthNone,
+		"jobs.get":                   runtime.AuthNone,
+		"jobs.detail":                runtime.AuthPool,
+		"jobs.recommended":           runtime.AuthUser,
+		"jobs.tracker":               runtime.AuthUser,
+		"jobs.locations":             runtime.AuthPool,
+		"jobs.companies":             runtime.AuthPool,
+		"jobs.preferences":           runtime.AuthUser,
+		"jobs.save":                  runtime.AuthUser,
+		"jobs.unsave":                runtime.AuthUser,
+		"auth.me":                    runtime.AuthUser,
+		"auth.validate":              runtime.AuthUser,
+		"profile.get":                runtime.AuthPool,
+		"profile.details":            runtime.AuthPool,
+		"profile.contact":            runtime.AuthPool,
+		"profile.network_info":       runtime.AuthPool,
+		"profile.skills":             runtime.AuthPool,
+		"profile.posts":              runtime.AuthPool,
+		"company.get":                runtime.AuthPool,
+		"company.jobs":               runtime.AuthPool,
+		"company.people":             runtime.AuthPool,
+		"company.posts":              runtime.AuthPool,
+		"company.follow":             runtime.AuthUser,
+		"company.unfollow":           runtime.AuthUser,
+		"school.get":                 runtime.AuthPool,
+		"feed.list":                  runtime.AuthUser,
+		"post.get":                   runtime.AuthPool,
+		"post.comments":              runtime.AuthPool,
+		"post.reactions":             runtime.AuthPool,
+		"post.create":                runtime.AuthUser,
+		"post.delete":                runtime.AuthUser,
+		"post.react":                 runtime.AuthUser,
+		"post.unreact":               runtime.AuthUser,
+		"post.comment":               runtime.AuthUser,
+		"search.people":              runtime.AuthPool,
+		"search.companies":           runtime.AuthPool,
+		"search.posts":               runtime.AuthPool,
+		"search.schools":             runtime.AuthPool,
+		"search.groups":              runtime.AuthPool,
+		"search.events":              runtime.AuthPool,
+		"search.all":                 runtime.AuthPool,
+		"notifications.list":         runtime.AuthUser,
+		"notifications.badge":        runtime.AuthUser,
+		"notifications.mark_read":    runtime.AuthUser,
+		"network.connections":        runtime.AuthUser,
+		"network.invitations":        runtime.AuthUser,
+		"network.invite":             runtime.AuthUser,
+		"network.invitation_respond": runtime.AuthUser,
+		"network.connection_remove":  runtime.AuthUser,
+		"network.follow":             runtime.AuthUser,
+		"network.unfollow":           runtime.AuthUser,
+		"messaging.conversations":    runtime.AuthUser,
+		"messaging.messages":         runtime.AuthUser,
+		"messaging.mailbox_counts":   runtime.AuthUser,
+		"messaging.send":             runtime.AuthUser,
+		"messaging.seen":             runtime.AuthUser,
+		"account.settings":           runtime.AuthUser,
 	}
 
 	if len(m.Operations) != len(expectedAuth) {
@@ -281,6 +313,38 @@ func TestLinkedInPackAllOperationsInGoja(t *testing.T) {
 			params: map[string]any{"mailbox_urn": "urn:li:fsd_profile:ACoAAA1"},
 			body:   `{"data":{"data":{"messengerConversationsBySyncToken":{"*elements":["urn:li:msg_conversation:1"]}}},"included":[{"$type":"com.linkedin.messenger.Conversation","entityUrn":"urn:li:msg_conversation:1","unreadCount":1,"*conversationParticipants":["urn:li:p:3"]},{"$type":"com.linkedin.messenger.MessagingParticipant","entityUrn":"urn:li:p:3","participantType":{"member":{"firstName":{"text":"Grace"},"lastName":{"text":"Hopper"}}}},{"$type":"com.linkedin.messenger.Message","entityUrn":"urn:li:m:1","*conversation":"urn:li:msg_conversation:1","deliveredAt":1,"body":{"text":"Hello!"}}]}`,
 		},
+		{op: "jobs.detail", params: map[string]any{"id": "12345"}, body: `{"data":{"title":"Go Dev","formattedLocation":"Remote"}}`},
+		{op: "jobs.recommended", params: map[string]any{"count": 5}, body: `{"elements":[{"entityUrn":"urn:li:fsd_jobPostingCard:1","jobPostingTitle":"Go Dev"}]}`},
+		{op: "jobs.locations", params: map[string]any{"q": "Buenos Aires"}, body: `{"elements":[{"targetUrn":"urn:li:geo:100446943","text":{"text":"Buenos Aires"}}]}`},
+		{op: "jobs.companies", params: map[string]any{"q": "Microsoft"}, body: `{"elements":[{"targetUrn":"urn:li:company:1035","text":{"text":"Microsoft"}}]}`},
+		{op: "jobs.preferences", params: map[string]any{}, body: `{"data":{},"included":[]}`},
+		{op: "jobs.save", params: map[string]any{"id": "12345"}, body: `{}`},
+		{op: "jobs.unsave", params: map[string]any{"id": "12345"}, body: `{}`},
+		{op: "profile.details", params: map[string]any{"slug": "ada", "section": "experience"}, body: `{"data":{},"included":[{"$type":"com.linkedin.voyager.dash.identity.profile.Profile","publicIdentifier":"ada"},{"$type":"com.linkedin.voyager.dash.identity.profile.Position","title":"Engineer","companyName":"Acme"}]}`},
+		{op: "profile.network_info", params: map[string]any{"slug": "ada"}, body: `{"followersCount":100,"connectionsCount":50,"following":false}`},
+		{op: "profile.skills", params: map[string]any{"slug": "ada"}, body: `{"elements":[{"entityUrn":"urn:li:skill:1","name":"Go"}]}`},
+		{op: "company.people", params: map[string]any{"company_id": "1035"}, body: `{"data":{},"included":[{"$type":"com.linkedin.voyager.dash.search.EntityResultViewModel","title":{"text":"Alice"},"navigationUrl":"https://www.linkedin.com/in/alice"}]}`},
+		{op: "company.posts", params: map[string]any{"slug": "microsoft"}, body: `{"elements":[]}`},
+		{op: "company.follow", params: map[string]any{"company_id": "1035"}, body: `{}`},
+		{op: "company.unfollow", params: map[string]any{"company_id": "1035"}, body: `{}`},
+		{op: "post.reactions", params: map[string]any{"id": "12345"}, body: `{"elements":[{"entityUrn":"urn:li:r:1","reactionType":"LIKE"}]}`},
+		{op: "post.create", params: map[string]any{"text": "Hello world"}, body: `{"value":"urn:li:activity:999"}`},
+		{op: "post.delete", params: map[string]any{"id": "999"}, body: `{}`},
+		{op: "post.react", params: map[string]any{"id": "999", "type": "like"}, body: `{}`},
+		{op: "post.unreact", params: map[string]any{"id": "999"}, body: `{}`},
+		{op: "post.comment", params: map[string]any{"id": "999", "text": "Great post!"}, body: `{"urn":"urn:li:comment:1"}`},
+		{op: "notifications.badge", params: map[string]any{}, body: `{"unseenCount":3}`},
+		{op: "notifications.mark_read", params: map[string]any{"urn": "urn:li:notif:1"}, body: `{}`},
+		{op: "network.invite", params: map[string]any{"profile_urn": "urn:li:fsd_profile:ACoAAA1", "message": "Hi!"}, body: `{}`},
+		{op: "network.invitation_respond", params: map[string]any{"id": "12345", "action": "accept"}, body: `{}`},
+		{op: "network.connection_remove", params: map[string]any{"profile_urn": "urn:li:fsd_profile:ACoAAA1"}, body: `{}`},
+		{op: "network.follow", params: map[string]any{"profile_urn": "urn:li:fsd_profile:ACoAAA1"}, body: `{}`},
+		{op: "network.unfollow", params: map[string]any{"profile_urn": "urn:li:fsd_profile:ACoAAA1"}, body: `{}`},
+		{op: "messaging.messages", params: map[string]any{"conversation_urn": "urn:li:msg_conversation:(urn:li:fsd_profile:ME,1)"}, body: `{"included":[{"$type":"com.linkedin.messenger.Message","entityUrn":"urn:li:m:1","body":{"text":"Hi"},"deliveredAt":1}]}`},
+		{op: "messaging.mailbox_counts", params: map[string]any{"mailbox_urn": "urn:li:fsd_profile:ACoAAA1"}, body: `{"data":{}}`},
+		{op: "messaging.send", params: map[string]any{"conversation_urn": "urn:li:msg_conversation:1", "mailbox_urn": "urn:li:fsd_profile:ACoAAA1", "text": "Hello"}, body: `{}`},
+		{op: "messaging.seen", params: map[string]any{}, body: `{}`},
+		{op: "account.settings", params: map[string]any{}, body: `{"data":{},"included":[]}`},
 	}
 
 	for _, tc := range cases {
@@ -289,7 +353,7 @@ func TestLinkedInPackAllOperationsInGoja(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildRequest(%s) error: %v", tc.op, err)
 			}
-			if req.Method != "GET" || !strings.HasPrefix(req.URL, "https://www.linkedin.com/") {
+			if (req.Method != "GET" && req.Method != "POST" && req.Method != "DELETE") || !strings.HasPrefix(req.URL, "https://www.linkedin.com/") {
 				t.Fatalf("unexpected request spec: %#v", req)
 			}
 
