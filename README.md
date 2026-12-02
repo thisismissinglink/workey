@@ -1,4 +1,6 @@
-# workey
+# workey v2
+
+> **Versions:** This document covers **v2** (pure-HTTP/2 Chrome TLS impersonation + `goja` JS pack runtime + `sessions.jsonl` pool, 57 LinkedIn operations). For the **v1** Chrome DevTools Protocol (CDP) browser architecture, see [README.v1.md](README.v1.md) or checkout tag `v1`.
 
 `workey` v2 is a standalone, zero-browser LinkedIn execution worker written in Go. It exposes a local HMAC-authenticated HTTP/Unix-socket API that executes embedded JavaScript provider packs inside a `dop251/goja` VM pool over pure-Go HTTP/2 with Chrome TLS fingerprint impersonation and a Nitter-style `sessions.jsonl` credential pool with circuit-breaker failover.
 
