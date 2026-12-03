@@ -156,8 +156,20 @@ func validateSession(sess Session, seen map[string]struct{}) error {
 	if sess.Proxy != "" {
 		u, err := url.Parse(sess.Proxy)
 		if err != nil || u.Scheme == "" || u.Host == "" {
-			return fmt.Errorf("invalid proxy url %q", sess.Proxy)
+			return fmt.Errorf("invalid proxy url")
 		}
+	}
+	return nil
+}
+
+// ValidateSessions validates a set of pooled sessions, including uniqueness of IDs.
+func ValidateSessions(sessions []Session) error {
+	seen := make(map[string]struct{}, len(sessions))
+	for i, sess := range sessions {
+		if err := validateSession(sess, seen); err != nil {
+			return fmt.Errorf("session %d: %w", i+1, err)
+		}
+		seen[sess.ID] = struct{}{}
 	}
 	return nil
 }
@@ -239,6 +251,7 @@ type Pool struct {
 	maxInFlightPerSession int
 	seq                   uint64
 	sessions              []*sessionEntry
+	retired               []*sessionEntry
 	users                 map[string]userEntry
 }
 
@@ -293,15 +306,22 @@ func (p *Pool) Acquire(excludeIDs ...string) (Lease, error) {
 
 	now := p.clock()
 	var best *sessionEntry
+	inFlightByID := make(map[string]int, len(p.sessions)+len(p.retired))
+	for _, entry := range p.sessions {
+		inFlightByID[entry.sess.ID] += entry.inFlight
+	}
+	for _, entry := range p.retired {
+		inFlightByID[entry.sess.ID] += entry.inFlight
+	}
 
 	for _, entry := range p.sessions {
 		if len(excludeIDs) > 0 && slices.Contains(excludeIDs, entry.sess.ID) {
 			continue
 		}
-		if entry.isBlocked(now) || entry.inFlight >= p.maxInFlightPerSession {
+		if entry.isBlocked(now) || inFlightByID[entry.sess.ID] >= p.maxInFlightPerSession {
 			continue
 		}
-		if best == nil || isBetterCandidate(entry, best) {
+		if best == nil || isBetterCandidateWithLoad(entry, inFlightByID[entry.sess.ID], best, inFlightByID[best.sess.ID]) {
 			best = entry
 		}
 	}
@@ -324,9 +344,39 @@ func (p *Pool) Acquire(excludeIDs ...string) (Lease, error) {
 	}, nil
 }
 
-func isBetterCandidate(candidate, current *sessionEntry) bool {
-	if candidate.inFlight != current.inFlight {
-		return candidate.inFlight < current.inFlight
+// ReplaceSessions atomically replaces pooled sessions. Identical entries retain state.
+func (p *Pool) ReplaceSessions(sessions []Session) error {
+	if err := ValidateSessions(sessions); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	old := make(map[string]*sessionEntry, len(p.sessions))
+	for _, e := range p.sessions {
+		old[e.sess.ID] = e
+	}
+	next := make([]*sessionEntry, 0, len(sessions))
+	used := make(map[*sessionEntry]bool)
+	for _, s := range sessions {
+		if e := old[s.ID]; e != nil && e.sess == s {
+			next = append(next, e)
+			used[e] = true
+		} else {
+			next = append(next, &sessionEntry{sess: s})
+		}
+	}
+	for _, e := range p.sessions {
+		if !used[e] && e.inFlight > 0 {
+			p.retired = append(p.retired, e)
+		}
+	}
+	p.sessions = next
+	return nil
+}
+
+func isBetterCandidateWithLoad(candidate *sessionEntry, candidateLoad int, current *sessionEntry, currentLoad int) bool {
+	if candidateLoad != currentLoad {
+		return candidateLoad < currentLoad
 	}
 	if !candidate.lastUsed.Equal(current.lastUsed) {
 		return candidate.lastUsed.Before(current.lastUsed)
@@ -340,6 +390,14 @@ func (p *Pool) release(entry *sessionEntry, outcome Outcome) {
 
 	if entry.inFlight > 0 {
 		entry.inFlight--
+	}
+	if entry.inFlight == 0 {
+		for i, e := range p.retired {
+			if e == entry {
+				p.retired = slices.Delete(p.retired, i, i+1)
+				break
+			}
+		}
 	}
 
 	now := p.clock()
@@ -456,6 +514,9 @@ func (p *Pool) Health() Health {
 		default:
 			h.Healthy++
 		}
+	}
+	for _, entry := range p.retired {
+		h.ActiveLeases += entry.inFlight
 	}
 
 	for id, entry := range p.users {

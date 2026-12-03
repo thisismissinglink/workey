@@ -104,6 +104,49 @@ func TestLoadJSONL(t *testing.T) {
 	}
 }
 
+func TestValidateSessionsDoesNotExposeProxy(t *testing.T) {
+	err := ValidateSessions([]Session{{ID: "s1", LiAt: "secret", JSESSIONID: "secret", Proxy: "http://user:password@:bad"}})
+	if err == nil || strings.Contains(err.Error(), "password") || strings.Contains(err.Error(), "user") {
+		t.Fatalf("expected sanitized validation error, got %v", err)
+	}
+}
+
+func TestReplaceSessionsRetiresLeasesAndPreservesUnchanged(t *testing.T) {
+	p := New([]Session{
+		{ID: "same", LiAt: "a", JSESSIONID: "1"},
+		{ID: "rotate", LiAt: "old", JSESSIONID: "2"},
+	}, WithMaxInFlightPerSession(1))
+	unchanged := p.sessions[0]
+	oldLease, err := p.Acquire("same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ReplaceSessions([]Session{
+		{ID: "same", LiAt: "a", JSESSIONID: "1"},
+		{ID: "rotate", LiAt: "new", JSESSIONID: "3"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if p.sessions[0] != unchanged {
+		t.Fatal("unchanged entry lost identity")
+	}
+	if _, err := p.Acquire("same"); !errors.Is(err, ErrNoAvailableSession) {
+		t.Fatalf("retired lease should count against logical ID capacity: %v", err)
+	}
+	oldLease.Release(OutcomeAuthFailed)
+	next, err := p.Acquire("same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Release(OutcomeOK)
+	if err := p.ReplaceSessions(nil); err != nil {
+		t.Fatal(err)
+	}
+	if h := p.Health(); h.Total != 0 {
+		t.Fatalf("empty refresh: %+v", h)
+	}
+}
+
 func TestLoadFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sessions.jsonl")

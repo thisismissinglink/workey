@@ -22,6 +22,7 @@ import (
 	"github.com/clysnelzum/workey/internal/pool"
 	"github.com/clysnelzum/workey/internal/runtime"
 	"github.com/clysnelzum/workey/internal/server"
+	"github.com/clysnelzum/workey/internal/sessionstore"
 	"github.com/clysnelzum/workey/internal/transport"
 	"github.com/clysnelzum/workey/packs"
 )
@@ -32,14 +33,18 @@ const (
 	readHeaderTimeout    = 10 * time.Second
 	writeTimeout         = 95 * time.Second
 	gracefulShutdownWait = 10 * time.Second
+	sessionLoadTimeout   = 10 * time.Second
 )
 
 type config struct {
-	Listen           string
-	AllowNonLoopback bool
-	Secret           string
-	SessionsFile     string
-	PublicHealth     bool
+	Listen                  string
+	AllowNonLoopback        bool
+	Secret                  string
+	SessionsFile            string
+	PublicHealth            bool
+	SessionsDriver          string
+	SessionsDSN             string
+	SessionsRefreshInterval time.Duration
 }
 
 func main() {
@@ -66,6 +71,15 @@ func runWithReady(ctx context.Context, args []string, getenv func(string) string
 	if err != nil {
 		return err
 	}
+	var source sessionstore.Source
+	if cfg.SessionsDriver != "" {
+		store, openErr := sessionstore.Open(cfg.SessionsDriver, cfg.SessionsDSN)
+		if openErr != nil {
+			return errors.New("open sessions database failed")
+		}
+		source = store
+		defer store.Close()
+	}
 
 	pack, err := runtime.LoadPack(packs.Embedded, "linkedin")
 	if err != nil {
@@ -85,6 +99,14 @@ func runWithReady(ctx context.Context, args []string, getenv func(string) string
 		}
 	}
 	sessPool := pool.New(sessions)
+	refreshCtx, cancelRefresh := context.WithCancel(ctx)
+	defer cancelRefresh()
+	if source != nil {
+		sessions, err = loadInitialSessions(ctx, source, sessPool)
+		if err != nil {
+			return errors.New("load sessions database failed")
+		}
+	}
 
 	factory := func(proxyURL string) (transport.Client, error) {
 		if proxyURL == "" {
@@ -114,6 +136,21 @@ func runWithReady(ctx context.Context, args []string, getenv func(string) string
 		return fmt.Errorf("open listener %q: %w", cfg.Listen, err)
 	}
 	defer cleanup()
+	var refreshDone chan struct{}
+	if source != nil {
+		refreshDone = make(chan struct{})
+		go func() {
+			defer close(refreshDone)
+			refreshSessions(refreshCtx, source, sessPool, cfg.SessionsRefreshInterval, logger)
+		}()
+	}
+	stopRefresh := func() {
+		cancelRefresh()
+		if refreshDone != nil {
+			<-refreshDone
+		}
+	}
+	defer stopRefresh()
 
 	srv := &http.Server{
 		Handler:           handler,
@@ -140,11 +177,13 @@ func runWithReady(ctx context.Context, args []string, getenv func(string) string
 
 	select {
 	case err := <-errCh:
+		stopRefresh()
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
 		return err
 	case <-ctx.Done():
+		stopRefresh()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), gracefulShutdownWait)
 		defer cancel()
 		shutdownErr := srv.Shutdown(shutdownCtx)
@@ -156,6 +195,41 @@ func runWithReady(ctx context.Context, args []string, getenv func(string) string
 			return serveErr
 		}
 		return shutdownErr
+	}
+}
+
+func loadInitialSessions(ctx context.Context, source sessionstore.Source, sessPool *pool.Pool) ([]pool.Session, error) {
+	loadCtx, cancel := context.WithTimeout(ctx, sessionLoadTimeout)
+	defer cancel()
+	sessions, err := source.Active(loadCtx)
+	if err != nil {
+		return nil, errors.New("load sessions failed")
+	}
+	if err := sessPool.ReplaceSessions(sessions); err != nil {
+		return nil, errors.New("replace sessions failed")
+	}
+	return sessions, nil
+}
+
+func refreshSessions(ctx context.Context, source sessionstore.Source, sessPool *pool.Pool, interval time.Duration, logger *slog.Logger) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			loadCtx, cancel := context.WithTimeout(ctx, sessionLoadTimeout)
+			sessions, err := source.Active(loadCtx)
+			cancel()
+			if err != nil {
+				logger.Warn("sessions refresh failed")
+				continue
+			}
+			if err := sessPool.ReplaceSessions(sessions); err != nil {
+				logger.Warn("sessions refresh failed")
+			}
+		}
 	}
 }
 
@@ -187,6 +261,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	fs.BoolVar(&cfg.AllowNonLoopback, "allow-non-loopback", allowNonLoopbackDefault, "allow non-loopback TCP listen addresses")
 	fs.StringVar(&cfg.SessionsFile, "sessions", strings.TrimSpace(getenv("WORKEY_SESSIONS_FILE")), "path to sessions.jsonl file")
 	fs.BoolVar(&cfg.PublicHealth, "public-health", publicHealthDefault, "allow unauthenticated GET /v1/health")
+	fs.StringVar(&cfg.SessionsDriver, "sessions-driver", strings.TrimSpace(getenv("WORKEY_SESSIONS_DRIVER")), "sessions backend driver")
 
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
@@ -206,6 +281,26 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 
 	cfg.SessionsFile = strings.TrimSpace(cfg.SessionsFile)
+	cfg.SessionsDriver = strings.TrimSpace(cfg.SessionsDriver)
+	cfg.SessionsDSN = strings.TrimSpace(getenv("WORKEY_SESSIONS_DSN"))
+	if cfg.SessionsDriver != "" && cfg.SessionsDSN == "" {
+		return config{}, errors.New("WORKEY_SESSIONS_DSN is required when WORKEY_SESSIONS_DRIVER is set")
+	}
+	if cfg.SessionsDriver == "" && cfg.SessionsDSN != "" {
+		return config{}, errors.New("WORKEY_SESSIONS_DRIVER is required when WORKEY_SESSIONS_DSN is set")
+	}
+	if cfg.SessionsDriver != "" && cfg.SessionsFile != "" {
+		return config{}, errors.New("sessions file and database driver are mutually exclusive")
+	}
+	refreshRaw := strings.TrimSpace(getenv("WORKEY_SESSIONS_REFRESH_INTERVAL"))
+	cfg.SessionsRefreshInterval = 30 * time.Second
+	if refreshRaw != "" {
+		d, parseErr := time.ParseDuration(refreshRaw)
+		if parseErr != nil || d <= 0 {
+			return config{}, errors.New("invalid WORKEY_SESSIONS_REFRESH_INTERVAL")
+		}
+		cfg.SessionsRefreshInterval = d
+	}
 
 	return cfg, nil
 }

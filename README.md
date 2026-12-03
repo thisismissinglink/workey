@@ -31,6 +31,10 @@ internal/contract     ──► Operation execution, auth routing (none / pool /
 
 ## Quickstart
 
+For a shared or versioned session catalog, see the optional
+[PostgreSQL session store](docs/session-store.md). File-based sessions remain
+available for standalone installations.
+
 ### 1. Build the binary
 
 ```bash

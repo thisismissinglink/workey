@@ -3,15 +3,19 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/clysnelzum/workey/internal/pool"
 	"github.com/clysnelzum/workey/internal/server"
 )
 
@@ -67,6 +71,139 @@ func TestParseConfigSecretValidation(t *testing.T) {
 				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestParseConfigDatabaseSessions(t *testing.T) {
+	cfg, err := parseConfig(nil, mapEnv(map[string]string{
+		"WORKEY_SECRET":          testSecret,
+		"WORKEY_SESSIONS_DRIVER": "postgres",
+		"WORKEY_SESSIONS_DSN":    "postgres://secret",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionsDriver != "postgres" || cfg.SessionsDSN != "postgres://secret" || cfg.SessionsRefreshInterval != 30*time.Second {
+		t.Fatalf("unexpected database config: %+v", cfg)
+	}
+	for _, env := range []map[string]string{
+		{"WORKEY_SECRET": testSecret, "WORKEY_SESSIONS_DRIVER": "postgres"},
+		{"WORKEY_SECRET": testSecret, "WORKEY_SESSIONS_DSN": "postgres://secret"},
+		{"WORKEY_SECRET": testSecret, "WORKEY_SESSIONS_DRIVER": "postgres", "WORKEY_SESSIONS_DSN": "dsn", "WORKEY_SESSIONS_FILE": "sessions.jsonl"},
+		{"WORKEY_SECRET": testSecret, "WORKEY_SESSIONS_REFRESH_INTERVAL": "invalid"},
+	} {
+		if _, err := parseConfig(nil, mapEnv(env)); err == nil {
+			t.Fatalf("expected invalid config error for %v", env)
+		}
+	}
+	if _, err := parseConfig([]string{"-sessions-driver", "postgres"}, mapEnv(map[string]string{
+		"WORKEY_SECRET": testSecret, "WORKEY_SESSIONS_DSN": "dsn",
+	})); err != nil {
+		t.Fatalf("driver flag should be accepted: %v", err)
+	}
+	if _, err := parseConfig([]string{"-sessions-dsn", "secret"}, mapEnv(map[string]string{"WORKEY_SECRET": testSecret})); err == nil {
+		t.Fatal("DSN must not be accepted as a command-line flag")
+	}
+}
+
+type sourceResult struct {
+	sessions []pool.Session
+	err      error
+}
+
+type fakeSource struct {
+	mu      sync.Mutex
+	results []sourceResult
+	calls   int
+}
+
+func (f *fakeSource) Active(ctx context.Context) ([]pool.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if len(f.results) == 0 {
+		return nil, errors.New("sensitive backend failure")
+	}
+	r := f.results[0]
+	f.results = f.results[1:]
+	return r.sessions, r.err
+}
+
+func TestSessionSourceStartupAndRefresh(t *testing.T) {
+	initial := pool.Session{ID: "s1", LiAt: "li_at_1", JSESSIONID: "ajax:1"}
+	recovered := pool.Session{ID: "s2", LiAt: "li_at_2", JSESSIONID: "ajax:2"}
+	src := &fakeSource{results: []sourceResult{
+		{sessions: []pool.Session{initial}},
+		{err: errors.New("secret-bearing backend error")},
+		{sessions: []pool.Session{}},
+		{sessions: []pool.Session{recovered}},
+	}}
+	p := pool.New(nil)
+	got, err := loadInitialSessions(context.Background(), src, p)
+	if err != nil || len(got) != 1 || p.Health().Total != 1 {
+		t.Fatalf("initial load: sessions=%v health=%+v err=%v", got, p.Health(), err)
+	}
+
+	var logs strings.Builder
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		refreshSessions(ctx, src, p, 10*time.Millisecond, logger)
+	}()
+	waitCalls := func(calls int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			src.mu.Lock()
+			got := src.calls
+			src.mu.Unlock()
+			if got >= calls {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("source calls did not reach %d", calls)
+	}
+	waitFor := func(total int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if p.Health().Total == total {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("pool total = %d, want %d; logs: %s", p.Health().Total, total, logs.String())
+	}
+	waitCalls(2)
+	if p.Health().Total != 1 {
+		t.Fatalf("failed refresh did not retain last good snapshot: %+v", p.Health())
+	}
+	waitFor(0) // successful empty result clears the pool
+	waitCalls(4)
+	waitFor(1) // a later successful snapshot recovers
+	if strings.Contains(logs.String(), "secret-bearing") {
+		t.Fatalf("backend error leaked into logs: %s", logs.String())
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("refresh worker did not stop after cancellation")
+	}
+}
+
+func TestInitialSessionLoadFailureLeavesPoolUnchanged(t *testing.T) {
+	old := pool.Session{ID: "old", LiAt: "li_at", JSESSIONID: "ajax"}
+	p := pool.New([]pool.Session{old})
+	src := &fakeSource{results: []sourceResult{{err: errors.New("backend secret")}}}
+	if _, err := loadInitialSessions(context.Background(), src, p); err == nil {
+		t.Fatal("expected startup load failure")
+	}
+	if p.Health().Total != 1 {
+		t.Fatalf("failed initial load changed pool: %+v", p.Health())
 	}
 }
 
